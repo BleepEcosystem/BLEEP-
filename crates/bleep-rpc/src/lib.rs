@@ -540,7 +540,6 @@ fn register_validator_stake(
         nonce,
         &kyber_public_key,
         &vrf_public_key,
-        &vrf_public_key,
     );
     if !verify_tx_signature(&request_hash, &proof, &signing_public_key) {
         return Err((

@@ -1082,6 +1082,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     .get_active_validators()
                                     .into_iter()
                                     .filter(|validator| validator.can_participate())
+                                    .cloned()
                                     .collect();
                                 let proposer_id = active
                                     .iter()
@@ -1245,6 +1246,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             .get_active_validators()
                             .into_iter()
                             .filter(|validator| validator.can_participate())
+                            .cloned()
                             .collect();
                         let keys = active_validators
                             .iter()
