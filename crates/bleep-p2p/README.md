@@ -2,7 +2,7 @@
 
 **Post-Quantum P2P Networking — BLEEP Quantum Trust Network**
 
-`bleep-p2p` implements the peer-to-peer networking stack for BLEEP nodes. All inter-node messages are authenticated with SPHINCS+ signatures and dropped before payload processing if unauthenticated. Session keys are established via Kyber-1024 KEM. An onion router provides multi-hop anonymised delivery for privacy-sensitive operations.
+`bleep-p2p` implements the peer-to-peer networking stack for BLEEP nodes. All inter-node messages are authenticated with SPHINCS+ signatures and dropped before payload processing if unauthenticated. Session keys are established via ML-KEM-1024. An onion router provides multi-hop anonymised delivery for privacy-sensitive operations.
 
 ---
 
@@ -21,13 +21,13 @@ Copyright © 2026 Muhammad Attahir.
 │                                                              │
 │  ┌─────────────────┐  ┌──────────────┐  ┌───────────────┐   │
 │  │  PeerManager    │  │    Gossip    │  │  OnionRouter  │   │
-│  │  + AI scoring   │  │   Protocol   │  │  Kyber-1024   │   │
+│  │  + AI scoring   │  │   Protocol   │  │  ML-KEM-1024  │   │
 │  │  + Sybil detect │  │  Plumtree    │  │  AES-256-GCM  │   │
 │  └─────────────────┘  └──────────────┘  └───────────────┘   │
 │  ┌──────────────────────────────────────────────────────┐    │
 │  │               MessageProtocol                        │    │
 │  │  TCP framing · AES-256-GCM · SPHINCS+ signatures    │    │
-│  │  Kyber-1024 KEM · Anti-replay nonce cache (64k LRU) │    │
+│  │  ML-KEM-1024 · Anti-replay nonce cache (bounded)     │    │
 │  └──────────────────────────────────────────────────────┘    │
 │  ┌──────────────────────────────────────────────────────┐    │
 │  │                  KademliaDHT                         │    │
@@ -44,13 +44,13 @@ Every message on the BLEEP P2P network is post-quantum authenticated:
 
 | Operation | Algorithm | Standard |
 |---|---|---|
-| Node identity (long-term) | SPHINCS+-SHAKE-256f-simple | FIPS 205, SL5 |
-| Session key establishment | Kyber-1024 / ML-KEM-1024 | FIPS 203, SL5 |
+| Node identity (long-term) | SPHINCS+-SHAKE-256f-simple | Legacy/round-3 API; FIPS 205 conformance not claimed |
+| Session key establishment | ML-KEM-1024 | FIPS 203 algorithm; implementation conformance not claimed |
 | Session encryption | AES-256-GCM | NIST SP 800-38D |
-| Onion routing per-hop | Kyber-1024 + AES-256-GCM | — |
+| Onion routing per-hop | ML-KEM-1024 + AES-256-GCM | — |
 | Peer ID derivation | Deterministic hash of SPHINCS+ public key | SHA3-256 |
 
-Unauthenticated messages are dropped at the receive boundary before any deserialization. A 2 MiB size gate is enforced at the receive boundary before any deserialization — preventing memory exhaustion from oversized gossip messages.
+Length-prefixed P2P frame bodies larger than 2 MiB are rejected before allocation and bincode deserialization. The limit applies to all frame types; message authentication is verified after bounded frame decoding.
 
 ---
 
@@ -70,7 +70,7 @@ Epidemic broadcast protocol for propagating blocks, transactions, and governance
 
 ### `OnionRouter`
 
-Encrypts messages in layered Kyber-1024 + AES-256-GCM envelopes to route traffic through up to 6 relay hops, obscuring the originating IP address. Each hop decrypts one layer, forwards to the next hop, and has no knowledge of the full path.
+Encrypts messages in layered ML-KEM-1024 + AES-256-GCM envelopes to route traffic through up to 6 relay hops, obscuring the originating IP address. Each hop decrypts one layer, forwards to the next hop, and has no knowledge of the full path.
 
 ### `MessageProtocol`
 
@@ -78,7 +78,7 @@ Transport-layer framing and authentication:
 - TCP with length-prefixed frames
 - AES-256-GCM authenticated encryption per connection
 - SPHINCS+ message signatures for integrity on all protocol messages
-- Kyber-1024 KEM for forward-secret session establishment
+- ML-KEM-1024 for forward-secret session establishment
 - Anti-replay nonce cache: 64k slots, LRU eviction
 
 ---
@@ -93,10 +93,31 @@ Transport-layer framing and authentication:
 | `bootstrap_peers` | `[]` | Initial peers for DHT seeding |
 | `max_peers` | `50` | Maximum connected peers |
 | `gossip_fanout` | `8` | Plumtree eager-push fanout |
-| `max_gossip_msg_bytes` | `2,097,152` (2 MiB) | Receive-boundary size gate |
 | `enable_onion` | `false` | Enable onion routing (opt-in) |
 | `quantum_mode` | `true` | Use PQC for all sessions (always enabled in production) |
 | `anti_replay_cache_slots` | `65,536` | LRU nonce cache size |
+
+All P2P frame bodies have a fixed 2 MiB maximum (`MAX_FRAME_BYTES`), enforced before deserialization. This is a protocol limit, not a configurable `P2PNodeConfig` field.
+
+The node binary also reads these environment variables:
+
+| Variable | Default | Description |
+|---|---|---|
+| `BLEEP_P2P_LISTEN_ADDR` | `0.0.0.0:7700` | TCP listen address |
+| `BLEEP_P2P_SEEDS` | empty | Comma-separated `host:port` addresses for authenticated outbound bootstrap dialing |
+
+For example, start a node that listens publicly and dials two known peers:
+
+```sh
+BLEEP_P2P_LISTEN_ADDR=0.0.0.0:7700 \
+BLEEP_P2P_SEEDS=198.51.100.10:7700,198.51.100.11:7700 \
+cargo run --bin bleep
+```
+
+Each successful seed connection performs the SPHINCS+ identity admission and
+Kyber session exchange before adding the peer to the local Kademlia routing
+table. Seed addresses must be reachable from the node; public keys are learned
+and verified during the authenticated handshake.
 
 ---
 
@@ -124,7 +145,7 @@ async fn main() {
 
 ## Integration with Consensus
 
-`bleep-p2p` connects to `bleep-consensus` via `GossipBridge` — an async channel that forwards incoming block proposals and votes to the consensus engine, and outgoing signed blocks and votes back to the gossip network. The bridge enforces the 2 MiB size gate and SPHINCS+ authentication before any message reaches the consensus layer.
+`bleep-p2p` connects to `bleep-consensus` via `GossipBridge` — an async channel that forwards incoming block proposals and votes to the consensus engine, and outgoing signed blocks and votes back to the gossip network. The P2P transport enforces the 2 MiB frame limit before deserialization and verifies SPHINCS+ authentication before dispatching authenticated messages.
 
 ---
 

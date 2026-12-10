@@ -103,7 +103,7 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum WalletCommand {
-    /// Generate a new SPHINCS+ + Kyber-768 keypair and encrypted wallet
+    /// Generate a new SPHINCS+ + Kyber-1024 keypair and encrypted wallet
     Create,
     /// Query balance from /rpc/state (offline fallback to local RocksDB)
     Balance,
@@ -172,8 +172,9 @@ pub enum ValidatorCommand {
 
     /// Submit slashing evidence for a misbehaving validator.
     ///
-    /// Evidence format: JSON-encoded `SlashingEvidence` (DoubleSigning | Equivocation | Downtime).
-    /// If valid, the SlashingEngine applies the penalty immediately.
+    /// Evidence format: JSON-encoded `SlashingEvidence` (DoubleSigning | Equivocation).
+    /// SPHINCS+ proofs are checked against the registered validator key. Downtime
+    /// counters are rejected because they have no independently verifiable proof.
     SubmitEvidence {
         /// Path to JSON file containing SlashingEvidence
         #[arg(long)]
@@ -203,7 +204,10 @@ pub enum GovernanceCommand {
 #[derive(Subcommand)]
 pub enum StateCommand {
     Snapshot,
-    Restore { snapshot_path: String },
+    Restore {
+        #[arg(long = "path")]
+        snapshot_path: String,
+    },
 }
 
 // ── PAT ───────────────────────────────────────────────────────────────────────
@@ -352,6 +356,15 @@ pub enum OracleCommand {
     Price {
         /// Asset pair, e.g. BLEEP/USD
         asset: String,
+    },
+    /// Register an operator's SPHINCS+ public key with the node.
+    Register {
+        /// Operator public key (hex-encoded)
+        #[arg(long)]
+        operator_id: String,
+        /// Slashing balance reserved for this operator
+        #[arg(long, default_value = "0")]
+        slashing_balance: u128,
     },
     /// Submit a price update as an oracle operator
     Submit {

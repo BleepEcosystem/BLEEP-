@@ -264,6 +264,12 @@ pub struct CoordinatorManager {
     pub current_height: u64,
 }
 
+impl Default for CoordinatorManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CoordinatorManager {
     /// Create a new coordinator manager
     pub fn new() -> Self {
@@ -386,6 +392,7 @@ impl CoordinatorManager {
 mod tests {
     use super::*;
     use crate::shard_registry::EpochId;
+    use std::collections::BTreeSet;
 
     #[test]
     fn test_coordinator_creation() {

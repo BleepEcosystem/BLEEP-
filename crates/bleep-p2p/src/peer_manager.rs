@@ -117,7 +117,7 @@ impl PeerManager {
         &self,
         id: NodeId,
         addr: SocketAddr,
-        ed25519_pubkey: Vec<u8>,
+        identity_public_key: Vec<u8>,
         sphincs_pubkey: Vec<u8>,
         identity_proof_challenge: &[u8],
         identity_proof_signature: &[u8],
@@ -153,7 +153,7 @@ impl PeerManager {
         })?;
 
         // 5. Build PeerInfo and score
-        let mut peer = PeerInfo::new(id.clone(), addr, ed25519_pubkey, sphincs_pubkey);
+        let mut peer = PeerInfo::new(id.clone(), addr, identity_public_key, sphincs_pubkey);
         let score = self.scoring.calculate_score(&id);
         peer.trust_score = score;
         peer.status = if score >= TRUST_HEALTHY_THRESHOLD {
@@ -260,6 +260,16 @@ impl PeerManager {
             .collect()
     }
 
+    /// Peers that are authenticated and can participate in network traffic,
+    /// even before they have reached the Healthy threshold.
+    pub fn eligible_peers(&self) -> Vec<PeerInfo> {
+        self.peers
+            .iter()
+            .filter(|e| !matches!(e.value().status, PeerStatus::Malicious | PeerStatus::Banned))
+            .map(|e| e.value().clone())
+            .collect()
+    }
+
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
@@ -284,23 +294,27 @@ impl PeerManager {
         let now = unix_now();
         let mut to_ban: Vec<NodeId> = Vec::new();
         let mut to_remove: Vec<NodeId> = Vec::new();
+        let mut to_update: Vec<(NodeId, f64, PeerStatus)> = Vec::new();
 
+        // DashMap iterators hold shard read locks for the entire loop body. Do not
+        // call `get_mut()` while a `self.peers.iter()` entry is still alive; that
+        // would attempt to upgrade a read lock to a write lock on the same shard and
+        // deadlock. Snapshot the data first, then drop the iterator and mutate later.
         for entry in self.peers.iter() {
             let id = entry.key().clone();
             let peer = entry.value();
 
-            // Evict very stale peers
             if now.saturating_sub(peer.last_seen) > self.config.peer_eviction_age_secs {
                 to_remove.push(id.clone());
                 continue;
             }
 
-            // Re-score and update status
             let score = self.scoring.calculate_score(&id);
-            drop(entry); // Release read lock before mutating
+            to_update.push((id.clone(), score, peer.status.clone()));
+        }
 
+        for (id, score, old_status) in to_update {
             if let Some(mut p) = self.peers.get_mut(&id) {
-                let old_status = p.status.clone();
                 p.trust_score = score;
                 p.status = if score >= TRUST_HEALTHY_THRESHOLD {
                     PeerStatus::Healthy
@@ -315,7 +329,7 @@ impl PeerManager {
                         .send(PeerEvent::StatusChanged(id.clone(), p.status.clone()));
                 }
                 if score < self.config.min_trust_score {
-                    to_ban.push(id);
+                    to_ban.push(id.clone());
                 }
             }
         }
@@ -364,7 +378,7 @@ impl PeerManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quantum_crypto::{sphincs_sign, Ed25519Keypair, SphincsKeypair};
+    use crate::quantum_crypto::{sphincs_sign, SphincsKeypair};
 
     fn make_test_pm() -> (Arc<PeerManager>, broadcast::Receiver<PeerEvent>) {
         let local_id = NodeId::random();
@@ -372,16 +386,16 @@ mod tests {
     }
 
     async fn add_test_peer(pm: &PeerManager, seed: u8) -> NodeId {
-        let ed_kp = Ed25519Keypair::generate();
+        let identity_kp = SphincsKeypair::generate();
         let sphincs_kp = SphincsKeypair::generate();
-        let id = NodeId::from_bytes(&ed_kp.public_key_bytes());
+        let id = NodeId::from_bytes(&identity_kp.public_key_bytes());
         let addr: SocketAddr = format!("10.0.0.{}:9000", seed).parse().unwrap();
         let challenge = b"test-handshake-context";
-        let sig = sphincs_sign(challenge, &sphincs_kp.secret_key.0).unwrap();
+        let sig = sphincs_sign(challenge, sphincs_kp.secret_key.expose()).unwrap();
         pm.add_peer(
             id.clone(),
             addr,
-            ed_kp.public_key_bytes(),
+            identity_kp.public_key_bytes(),
             sphincs_kp.public_key.0.clone(),
             challenge,
             &sig,
@@ -415,16 +429,16 @@ mod tests {
         pm.ban_peer(&id).await;
         assert!(pm.is_banned(&id));
 
-        let ed_kp = Ed25519Keypair::generate();
+        let identity_kp = SphincsKeypair::generate();
         let sphincs_kp = SphincsKeypair::generate();
         let addr: SocketAddr = "10.0.0.3:9001".parse().unwrap();
         let challenge = b"re-admit-context";
-        let sig = sphincs_sign(challenge, &sphincs_kp.secret_key.0).unwrap();
+        let sig = sphincs_sign(challenge, sphincs_kp.secret_key.expose()).unwrap();
         let result = pm
             .add_peer(
                 id.clone(),
                 addr,
-                ed_kp.public_key_bytes(),
+                identity_kp.public_key_bytes(),
                 sphincs_kp.public_key.0.clone(),
                 challenge,
                 &sig,
@@ -436,9 +450,9 @@ mod tests {
     #[tokio::test]
     async fn test_invalid_identity_proof_rejected() {
         let (pm, _rx) = make_test_pm();
-        let ed_kp = Ed25519Keypair::generate();
+        let identity_kp = SphincsKeypair::generate();
         let sphincs_kp = SphincsKeypair::generate();
-        let id = NodeId::from_bytes(&ed_kp.public_key_bytes());
+        let id = NodeId::from_bytes(&identity_kp.public_key_bytes());
         let addr: SocketAddr = "10.0.0.99:9000".parse().unwrap();
         let challenge = b"some-context";
         let bad_sig = vec![0u8; 64]; // invalid signature
@@ -446,7 +460,7 @@ mod tests {
             .add_peer(
                 id,
                 addr,
-                ed_kp.public_key_bytes(),
+                identity_kp.public_key_bytes(),
                 sphincs_kp.public_key.0,
                 challenge,
                 &bad_sig,
@@ -501,10 +515,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_maintenance_sweep_does_not_deadlock_with_live_peer() {
+        let (pm, _rx) = make_test_pm();
+        let id = add_test_peer(&pm, 21).await;
+
+        if let Some(mut peer) = pm.peers.get_mut(&id) {
+            peer.last_seen = unix_now();
+            peer.status = PeerStatus::Candidate;
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), pm.maintenance_sweep())
+            .await
+            .expect("maintenance_sweep should not deadlock while a live peer is present");
+
+        assert!(pm.get_peer(&id).is_some());
+    }
+
+    #[tokio::test]
     async fn test_event_broadcast_on_add() {
         let (pm, mut rx) = make_test_pm();
         let id = add_test_peer(&pm, 30).await;
         let event = rx.try_recv().unwrap();
-        assert!(matches!(event, PeerEvent::Added(_)));
+        assert!(matches!(event, PeerEvent::Added(event_id) if event_id == id));
     }
 }

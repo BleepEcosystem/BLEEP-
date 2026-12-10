@@ -2,70 +2,37 @@
 //!
 //! ## Hash strategy
 //!
-//! | Layer        | Function  | Rationale                                              |
-//! |--------------|-----------|--------------------------------------------------------|
-//! | Leaf hashing | SHA3-256  | External-facing; BLEEP's canonical PQ-safe hash        |
-//! | Tree nodes   | Blake3    | STARK-friendly; used by Winterfell internally          |
+//! | Layer        | Function                                                   |
+//! |--------------|------------------------------------------------------------|
+//! | Leaf hashing | Domain-separated SHA3-256                                  |
+//! | Tree nodes   | Position-bound, domain-separated Blake3                    |
+//! | Root         | Domain-separated Blake3 with the shared format version byte |
 //!
 //! The root produced here is the `sig_commitment_root` bound into the extended
 //! `BlockValidityAir` as a public input. Validators reconstruct it from the
 //! gossiped `sig_hashes` vector and reject any block whose header root differs.
 
-use blake3::Hasher as Blake3Hasher;
+use bleep_crypto::{
+    merkle_empty_leaf, merkle_hash_leaf, merkle_hash_node, verify_merkle_path, version_merkle_root,
+};
 use rayon::prelude::*;
-use sha3::{Digest, Sha3_256};
 
-use crate::types::{SigHash, SigCommitmentRoot};
-
-// Domain separators prevent second-preimage attacks across layers.
-const DOMAIN_LEAF:   &[u8] = b"bleep_sal_leaf_v1";
-const DOMAIN_NODE:   &[u8] = b"bleep_sal_node_v1";
-const DOMAIN_EMPTY:  &[u8] = b"bleep_sal_empty_v1";
+use crate::types::{SigCommitmentRoot, SigHash};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Leaf hashing — SHA3-256
+// Leaf hashing — shared BLEEP Merkle format
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compute `SHA3-256(DOMAIN_LEAF || sig_bytes)` — the canonical per-transaction
-/// commitment that travels over the gossip mesh in place of the full 49,856-byte
-/// SPHINCS+ signature.
+/// Hash a transaction signature with the canonical domain-separated leaf hash.
 #[inline]
 pub fn hash_sig(sig_bytes: &[u8]) -> SigHash {
-    let mut h = Sha3_256::new();
-    h.update(DOMAIN_LEAF);
-    h.update(sig_bytes);
-    h.finalize().into()
+    merkle_hash_leaf(sig_bytes)
 }
 
 /// Parallel variant — hashes all signatures in `sigs` using Rayon.
 /// Allocation cost: one `Vec<SigHash>` with `sigs.len()` elements.
 pub fn hash_sigs_parallel(sigs: &[Vec<u8>]) -> Vec<SigHash> {
-    sigs.par_iter()
-        .map(|s| hash_sig(s.as_slice()))
-        .collect()
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal node hashing — Blake3
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `Blake3(DOMAIN_NODE || left || right)` for internal tree nodes.
-#[inline]
-fn hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut h = Blake3Hasher::new();
-    h.update(DOMAIN_NODE);
-    h.update(left);
-    h.update(right);
-    *h.finalize().as_bytes()
-}
-
-/// Canonical padding leaf — all-zero input hashed with domain separator so the
-/// padded tree is distinguishable from one with a genuine empty-signature leaf.
-#[inline]
-fn empty_leaf() -> [u8; 32] {
-    let mut h = Blake3Hasher::new();
-    h.update(DOMAIN_EMPTY);
-    *h.finalize().as_bytes()
+    sigs.par_iter().map(|s| hash_sig(s.as_slice())).collect()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -100,11 +67,14 @@ impl SigCommitmentTree {
     /// # Panics
     /// Panics if `sig_hashes` is empty.
     pub fn new(sig_hashes: Vec<SigHash>) -> Self {
-        assert!(!sig_hashes.is_empty(), "SigCommitmentTree: leaf list must not be empty");
+        assert!(
+            !sig_hashes.is_empty(),
+            "SigCommitmentTree: leaf list must not be empty"
+        );
 
         let leaf_count = sig_hashes.len();
-        let padded_n   = leaf_count.next_power_of_two();
-        let total      = 2 * padded_n; // level-order array size (we skip index 0 for 1-based math)
+        let padded_n = leaf_count.next_power_of_two();
+        let total = 2 * padded_n; // level-order array size (we skip index 0 for 1-based math)
 
         let mut nodes: Vec<[u8; 32]> = vec![[0u8; 32]; total];
 
@@ -113,22 +83,27 @@ impl SigCommitmentTree {
             nodes[padded_n + i] = *h;
         }
         // Pad remaining leaf slots with the canonical empty leaf
-        let empty = empty_leaf();
+        let empty = merkle_empty_leaf();
         for i in leaf_count..padded_n {
             nodes[padded_n + i] = empty;
         }
         // Build internal nodes bottom-up (level-order 1-based indexing)
         for i in (1..padded_n).rev() {
-            nodes[i] = hash_node(&nodes[2 * i], &nodes[2 * i + 1]);
+            let level_start = 1usize << (usize::BITS - 1 - i.leading_zeros());
+            nodes[i] = merkle_hash_node(&nodes[2 * i], &nodes[2 * i + 1], (i - level_start) as u64);
         }
 
-        Self { leaf_count, nodes, padded_n }
+        Self {
+            leaf_count,
+            nodes,
+            padded_n,
+        }
     }
 
-    /// Root of the Merkle tree — the value bound into the STARK proof.
+    /// Versioned root — the value bound into the STARK proof.
     #[inline]
     pub fn root(&self) -> SigCommitmentRoot {
-        self.nodes[1]
+        version_merkle_root(&self.nodes[1])
     }
 
     /// Generate an inclusion proof for the leaf at `leaf_idx` (0-based,
@@ -145,35 +120,32 @@ impl SigCommitmentTree {
         // Walk from the leaf up to the root, collecting sibling hashes.
         let mut pos = self.padded_n + leaf_idx; // 1-based position
         while pos > 1 {
-            let sibling = if pos % 2 == 0 { pos + 1 } else { pos - 1 };
+            let sibling = if pos.is_multiple_of(2) {
+                pos + 1
+            } else {
+                pos - 1
+            };
             path.push(self.nodes[sibling]);
             pos /= 2;
         }
 
         MerkleProof {
             leaf_index: leaf_idx,
-            leaf:       self.nodes[self.padded_n + leaf_idx],
+            leaf: self.nodes[self.padded_n + leaf_idx],
             path,
-            padded_n:   self.padded_n,
+            padded_n: self.padded_n,
         }
     }
 
     /// Verify that `proof` is a valid inclusion proof against `root`.
     pub fn verify_proof(root: &SigCommitmentRoot, proof: &MerkleProof) -> bool {
-        let mut current = proof.leaf;
-        let mut pos = proof.padded_n + proof.leaf_index;
-
-        for sibling in &proof.path {
-            let (left, right) = if pos % 2 == 0 {
-                (&current, sibling)
-            } else {
-                (sibling, &current)
-            };
-            current = hash_node(left, right);
-            pos /= 2;
-        }
-
-        &current == root
+        verify_merkle_path(
+            root,
+            &proof.leaf,
+            proof.leaf_index,
+            proof.padded_n,
+            &proof.path,
+        )
     }
 }
 
@@ -204,17 +176,17 @@ pub struct MerkleProof {
 /// Uses Rayon for parallel SHA3-256 computation across all signatures,
 /// then builds the Blake3 Merkle tree sequentially.
 ///
-/// Typical timing for 512 SPHINCS+ signatures (49,856 bytes each) on an
+/// Typical timing for 512 SPHINCS+ signatures (49,088 bytes each) on an
 /// 8-core validator: **~45 ms** (dominated by SHA3-256 bandwidth, ~24.8 MB
 /// of input data).
 pub fn compute_sig_commitment(sigs: &[Vec<u8>]) -> (SigCommitmentRoot, Vec<SigHash>) {
-    assert!(!sigs.is_empty(), "compute_sig_commitment: at least one signature required");
+    assert!(
+        !sigs.is_empty(),
+        "compute_sig_commitment: at least one signature required"
+    );
 
     // Parallel SHA3-256 leaf hashing
-    let sig_hashes: Vec<SigHash> = sigs
-        .par_iter()
-        .map(|s| hash_sig(s.as_slice()))
-        .collect();
+    let sig_hashes: Vec<SigHash> = sigs.par_iter().map(|s| hash_sig(s.as_slice())).collect();
 
     let root = SigCommitmentTree::new(sig_hashes.clone()).root();
     (root, sig_hashes)
@@ -260,10 +232,10 @@ mod tests {
 
     #[test]
     fn merkle_proof_all_leaves() {
-        let sigs  = fake_sigs(8, 0x55);
+        let sigs = fake_sigs(8, 0x55);
         let (_root, hashes) = compute_sig_commitment(&sigs);
-        let tree  = SigCommitmentTree::new(hashes);
-        let root  = tree.root();
+        let tree = SigCommitmentTree::new(hashes);
+        let root = tree.root();
         for i in 0..8 {
             let proof = tree.generate_proof(i);
             assert!(
@@ -283,10 +255,10 @@ mod tests {
 
     #[test]
     fn tampered_proof_fails_verify() {
-        let sigs  = fake_sigs(4, 0x22);
+        let sigs = fake_sigs(4, 0x22);
         let (_root, hashes) = compute_sig_commitment(&sigs);
-        let tree  = SigCommitmentTree::new(hashes);
-        let root  = tree.root();
+        let tree = SigCommitmentTree::new(hashes);
+        let root = tree.root();
         let mut proof = tree.generate_proof(0);
         proof.path[0][0] ^= 0xFF; // corrupt first sibling
         assert!(!SigCommitmentTree::verify_proof(&root, &proof));
@@ -295,7 +267,7 @@ mod tests {
     #[test]
     fn non_power_of_two_leaf_count() {
         // 7 leaves should pad to 8 and still produce a valid root
-        let sigs  = fake_sigs(7, 0x11);
+        let sigs = fake_sigs(7, 0x11);
         let (root, hashes) = compute_sig_commitment(&sigs);
         assert!(verify_commitment_root(&root, &hashes));
         let tree = SigCommitmentTree::new(hashes);
@@ -307,9 +279,31 @@ mod tests {
     fn empty_leaf_distinguishable() {
         // A genuine all-zero signature must NOT collide with the empty-pad leaf.
         let genuine_zero_sig = vec![0u8; 49_856];
-        let genuine_hash     = hash_sig(&genuine_zero_sig);
-        let canonical_empty  = empty_leaf();
-        assert_ne!(genuine_hash, canonical_empty,
-            "genuine zero-sig must be distinguishable from canonical empty leaf");
+        let genuine_hash = hash_sig(&genuine_zero_sig);
+        let canonical_empty = merkle_empty_leaf();
+        assert_ne!(
+            genuine_hash, canonical_empty,
+            "genuine zero-sig must be distinguishable from canonical empty leaf"
+        );
+    }
+
+    #[test]
+    fn root_uses_shared_versioned_merkle_format() {
+        let sigs = fake_sigs(7, 0x45);
+        let hashes: Vec<_> = sigs.iter().map(|signature| hash_sig(signature)).collect();
+        let shared_root = bleep_crypto::merkle_root_from_hashes(&hashes).unwrap();
+        let tree_root = SigCommitmentTree::new(hashes).root();
+        assert_eq!(tree_root, shared_root);
+    }
+
+    #[test]
+    fn proof_rejects_wrong_leaf_position() {
+        let sigs = fake_sigs(4, 0x65);
+        let (_, hashes) = compute_sig_commitment(&sigs);
+        let tree = SigCommitmentTree::new(hashes);
+        let root = tree.root();
+        let mut proof = tree.generate_proof(0);
+        proof.leaf_index = 1;
+        assert!(!SigCommitmentTree::verify_proof(&root, &proof));
     }
 }

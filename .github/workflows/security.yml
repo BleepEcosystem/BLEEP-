@@ -4,6 +4,8 @@ on:
   schedule:
     # Run every Monday at 08:00 UTC
     - cron: "0 8 * * 1"
+  pull_request:
+    branches: ["main", "dev"]
   push:
     branches: ["main"]
   workflow_dispatch:
@@ -20,19 +22,17 @@ jobs:
     name: Cargo Audit
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version 0.22.2 --locked
 
       - name: Run audit
-        run: |
-          cargo audit --json > audit-report.json || true
-          cargo audit
+        run: cargo audit --deny warnings --json > audit-report.json
 
       - name: Upload audit report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4.3.3
         with:
           name: cargo-audit-report
           path: audit-report.json
@@ -45,13 +45,46 @@ jobs:
     name: Cargo Deny
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - uses: EmbarkStudios/cargo-deny-action@v1
-        with:
-          command: check all
-          arguments: --config .cargo-deny.toml
-        continue-on-error: true   # Report but don't block until deny.toml is tuned
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.20.2 --locked
+
+      - name: Run deny checks
+        run: cargo deny --config .github-deny.toml check all
+
+  # ------------------------------------------------------------------ #
+  #  cargo-fuzz — adversarial input coverage for critical parsing paths    #
+  # ------------------------------------------------------------------ #
+  fuzz:
+    name: Fuzz critical inputs
+    runs-on: ubuntu-22.04
+    needs: [cargo-audit, cargo-deny]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust nightly + cargo-fuzz
+        run: |
+          rustup toolchain install nightly --component rustfmt --profile minimal
+          cargo +nightly install cargo-fuzz --locked
+
+      - name: Fuzz P2P message parsing
+        working-directory: crates/bleep-p2p
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-fuzz-target
+        run: cargo +nightly fuzz run fuzz_secure_message_deserialize -- -max_total_time=30
+
+      - name: Fuzz block deserialization
+        working-directory: crates/bleep-core
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-fuzz-target
+        run: cargo +nightly fuzz run fuzz_block_deserialize -- -max_total_time=30
+
+      - name: Fuzz RPC request parsing
+        working-directory: crates/bleep-rpc
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-fuzz-target
+        run: cargo +nightly fuzz run fuzz_rpc_parsers -- -max_total_time=30
 
   # ------------------------------------------------------------------ #
   #  CodeQL — static analysis for Rust                                   #
@@ -65,7 +98,7 @@ jobs:
       security-events: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install system dependencies
         run: |
@@ -76,16 +109,16 @@ jobs:
             protobuf-compiler libssl-dev pkg-config
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@60168efe1c415ce0f5521ea06d5c2062adbeed1b # v3.28.17
         with:
           languages: rust
           queries: security-and-quality
 
       - name: Build for CodeQL
-        run: cargo build --workspace
+        run: cargo build --locked --workspace
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@60168efe1c415ce0f5521ea06d5c2062adbeed1b # v3.28.17
         with:
           category: "/language:rust"
 
@@ -96,7 +129,7 @@ jobs:
     name: Supply Chain Check
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Verify Cargo.lock is committed
         run: |

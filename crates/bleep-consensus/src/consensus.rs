@@ -27,13 +27,12 @@
 //! at nonce N included all bytes from nonces 0..N, making PoW unverifiable.
 //!
 //! **Fix:** A fresh `sha2::Sha256` is constructed per iteration over
-//! `block_commitment(32B) || nonce_le8(8B)`.
+//! `block.compute_hash()` (decoded to 32 bytes) || `nonce_le8(8B)`.
 //!
-//! ### S-04 — MEDIUM: `collect_votes` documented as network integration point
+//! ### S-04 — PBFT requires authenticated quorum evidence
 //!
-//! `eligible_voters()` replaces `collect_votes()` and is documented honestly:
-//! it returns eligible voter IDs from the local registry.  Real vote accumulation
-//! is handled by `PbftConsensusEngine` (the H-02-hardened engine).
+//! The adaptive driver does not infer a PBFT quorum from its local validator
+//! registry. PBFT finality requires authenticated prepare and commit votes.
 //!
 //! ### S-05 — MEDIUM: `verify_signature` uses correct peer public key
 //!
@@ -46,10 +45,9 @@
 //! Fixed: `filter(reputation < REPUTATION_SUSPECT_THRESHOLD)` → marked inactive.
 
 use log::{info, warn};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use bincode;
 use pqcrypto_sphincsplus::sphincsshake256fsimple;
 use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _, SecretKey as _};
 use sha2::{Digest, Sha256};
@@ -64,7 +62,9 @@ use bleep_crypto::zkp_verification::BLEEPError;
 // ── SPHINCS+-SHAKE-256-simple constants ───────────────────────────────────────
 
 /// Raw byte length of a SPHINCS+-SHAKE-256-simple detached signature.
-const SPHINCS_SIG_LEN: usize = 49856;
+/// This matches `PQCLEAN_SPHINCSSHAKE256FSIMPLE_CLEAN_CRYPTO_BYTES` in the
+/// upstream PQClean FFI for the actual `sphincsshake256fsimple` parameter set.
+const SPHINCS_SIG_LEN: usize = 49_856;
 
 /// Raw byte length of a SPHINCS+-SHAKE-256-simple public key.
 #[allow(dead_code)]
@@ -73,7 +73,6 @@ const SPHINCS_PK_LEN: usize = 32;
 // ── Reputation thresholds ─────────────────────────────────────────────────────
 
 /// Validators must meet this minimum to be eligible to vote in PBFT.
-const MIN_REPUTATION_FOR_VOTE: f64 = 0.75;
 
 /// Validators below this threshold are flagged and deactivated by monitoring.
 const REPUTATION_SUSPECT_THRESHOLD: f64 = 0.30;
@@ -293,24 +292,23 @@ impl BLEEPAdaptiveConsensus {
     /// Old code used `ring::digest::Context::update` inside the loop, accumulating
     /// all previous nonce bytes — producing a non-deterministic, unverifiable hash.
     ///
-    /// Fix: `block_commitment = SHA-256(bincode(block))` computed once.
-    /// Each iteration: `SHA-256(block_commitment || nonce_le8)` with a fresh hasher.
+    /// The canonical SHA3-256 block hash is shared with block signing.
+    /// Each iteration hashes `block_hash_bytes || nonce_le8` with a fresh hasher.
     #[allow(dead_code)]
     fn pow_algorithm(&mut self, block: &Block) -> bool {
-        let block_bytes = match bincode::serde::encode_to_vec(block, bincode::config::standard()) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("PoW: serialise failed: {}", e);
+        let commitment = match canonical_block_hash_bytes(block) {
+            Ok(hash) => hash,
+            Err(error) => {
+                warn!("PoW: invalid canonical block hash: {}", error);
                 return false;
             }
         };
-        let commitment: [u8; 32] = Sha256::digest(&block_bytes).into();
         let target = "0".repeat(self.pow_difficulty);
 
         for nonce in 0u64..10_000_000 {
             let mut h = Sha256::new();
-            h.update(&commitment);
-            h.update(&nonce.to_le_bytes());
+            h.update(commitment);
+            h.update(nonce.to_le_bytes());
             let hash_hex = hex::encode(h.finalize());
             if hash_hex.starts_with(&target) {
                 info!(
@@ -340,62 +338,12 @@ impl BLEEPAdaptiveConsensus {
     // ── PBFT  ─  S-04 FIX ────────────────────────────────────────────────────
 
     fn pbft_algorithm(&self, block: &Block, state: &mut BlockchainState) -> bool {
-        let leader = match self.select_pbft_leader() {
-            Some(l) => l,
-            None => return false,
-        };
-        if self
-            .networking
-            .broadcast_proposal(block, &leader.id.clone())
-            .is_err()
-        {
-            warn!("PBFT: broadcast failed for block {}", block.index);
-            return false;
-        }
-
-        // eligible_voters returns the candidate set from the local registry.
-        // Actual quorum enforcement (real network vote counting) is done by
-        // PbftConsensusEngine — this path is the mode-level driver only.
-        let candidates = self.eligible_voters();
-        if !self.has_quorum(&candidates) {
-            warn!(
-                "PBFT: insufficient eligible voters for block {} ({}/{})",
-                block.index,
-                candidates.len(),
-                (self.validators.len() as f64 * 0.66).ceil() as usize
-            );
-            return false;
-        }
-        state.add_block(block.clone()).is_ok()
-    }
-
-    fn select_pbft_leader(&self) -> Option<&Validator> {
-        let mut active: Vec<&Validator> = self
-            .validators
-            .values()
-            .filter(|v| v.active && v.reputation > 0.7)
-            .collect();
-        if active.is_empty() {
-            warn!("No eligible PBFT leaders.");
-            return None;
-        }
-        active.sort_by(|a, b| b.stake.cmp(&a.stake).then_with(|| a.id.cmp(&b.id)));
-        active.into_iter().next()
-    }
-
-    /// Return the set of validator IDs eligible to vote (local registry only).
-    /// S-04: renamed from `collect_votes`; no longer claims to count network votes.
-    fn eligible_voters(&self) -> HashSet<String> {
-        self.validators
-            .iter()
-            .filter(|(_, v)| v.active && v.reputation >= MIN_REPUTATION_FOR_VOTE)
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    fn has_quorum(&self, votes: &HashSet<String>) -> bool {
-        let required = (self.validators.len() as f64 * 0.66).ceil() as usize;
-        votes.len() >= required
+        let _ = state;
+        warn!(
+            "PBFT cannot accept block {} based on local validator eligibility; authenticated prepare and commit quorum is required",
+            block.index
+        );
+        false
     }
 
     // ── Validator monitoring  ─  logic-inversion fix ──────────────────────────
@@ -441,11 +389,9 @@ impl BLEEPAdaptiveConsensus {
     ///
     /// This implementation uses `self.signing_key.sk_bytes` (set once at init).
     ///
-    /// **Signed payload:** `SHA-256(bincode(block))` — 32 bytes.
+    /// **Signed payload:** the 32-byte canonical SHA3-256 block hash.
     pub fn sign_block(&self, block: &Block, _validator_id: &str) -> Result<Vec<u8>, String> {
-        let block_bytes = bincode::serde::encode_to_vec(block, bincode::config::standard())
-            .map_err(|e| format!("Serialise failed for block {}: {}", block.index, e))?;
-        let block_hash: [u8; 32] = Sha256::digest(&block_bytes).into();
+        let block_hash = canonical_block_hash_bytes(block)?;
 
         let sk = sphincsshake256fsimple::SecretKey::from_bytes(&self.signing_key.sk_bytes)
             .map_err(|e| format!("Invalid signing key: {:?}", e))?;
@@ -506,14 +452,13 @@ impl BLEEPAdaptiveConsensus {
             }
         };
 
-        let block_bytes = match bincode::serde::encode_to_vec(block, bincode::config::standard()) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("verify_signature: serialise failed: {}", e);
+        let block_hash = match canonical_block_hash_bytes(block) {
+            Ok(hash) => hash,
+            Err(error) => {
+                warn!("verify_signature: invalid canonical block hash: {}", error);
                 return false;
             }
         };
-        let block_hash: [u8; 32] = Sha256::digest(&block_bytes).into();
 
         let ok = sphincsshake256fsimple::verify_detached_signature(&sig, &block_hash, &pk).is_ok();
         if !ok {
@@ -538,11 +483,26 @@ impl BLEEPAdaptiveConsensus {
     /// **Fix:** `SHA-256(height_le8 || prev_hash_utf8)`, first 8 bytes → `u64`.
     pub fn compute_proposer_seed(height: u64, prev_hash: &str) -> u64 {
         let mut h = Sha256::new();
-        h.update(&height.to_le_bytes());
+        h.update(height.to_le_bytes());
         h.update(prev_hash.as_bytes());
         let d = h.finalize();
         u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
     }
+}
+
+fn canonical_block_hash_bytes(block: &Block) -> Result<[u8; 32], String> {
+    if block.protocol_version != bleep_core::block::CURRENT_PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported block protocol version {} (expected {})",
+            block.protocol_version,
+            bleep_core::block::CURRENT_PROTOCOL_VERSION
+        ));
+    }
+    let hash = block.compute_hash();
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(&hash, &mut bytes)
+        .map_err(|error| format!("invalid canonical block hash: {error}"))?;
+    Ok(bytes)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -587,6 +547,33 @@ mod tests {
         assert!(
             c.verify_signature(&block, &sig, &vid),
             "S-01: round-trip must pass"
+        );
+    }
+
+    #[test]
+    fn test_block_signature_uses_canonical_hash() {
+        let key = ValidatorSigningKey::generate();
+        let public_key = key.pk_bytes.clone();
+        let mut pubkeys = HashMap::new();
+        pubkeys.insert("v1".to_string(), public_key.clone());
+        let consensus = make_consensus(key, pubkeys);
+        let block = make_block(42);
+        let signature = consensus.sign_block(&block, "v1").unwrap();
+
+        let canonical_hash: [u8; 32] = hex::decode(block.compute_hash())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let pk = sphincsshake256fsimple::PublicKey::from_bytes(&public_key).unwrap();
+        let sig = sphincsshake256fsimple::DetachedSignature::from_bytes(&signature).unwrap();
+        assert!(
+            sphincsshake256fsimple::verify_detached_signature(&sig, &canonical_hash, &pk).is_ok()
+        );
+
+        let encoded = bincode::serde::encode_to_vec(&block, bincode::config::standard()).unwrap();
+        let legacy_hash: [u8; 32] = Sha256::digest(encoded).into();
+        assert!(
+            sphincsshake256fsimple::verify_detached_signature(&sig, &legacy_hash, &pk).is_err()
         );
     }
 
@@ -648,7 +635,7 @@ mod tests {
     fn test_proposer_seed_matches_sha256() {
         // Verify the implementation matches our documented formula.
         let mut h = Sha256::new();
-        h.update(&42u64.to_le_bytes());
+        h.update(42u64.to_le_bytes());
         h.update(b"genesis_hash");
         let d = h.finalize();
         let expected = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
@@ -664,13 +651,15 @@ mod tests {
     #[test]
     fn test_pow_hash_deterministic_per_nonce() {
         let block = make_block(0);
-        let bytes = bincode::serde::encode_to_vec(block, bincode::config::standard()).unwrap();
-        let commit: [u8; 32] = Sha256::digest(&bytes).into();
+        let commit: [u8; 32] = hex::decode(block.compute_hash())
+            .unwrap()
+            .try_into()
+            .unwrap();
 
         let hash_fn = |n: u64| {
             let mut h = Sha256::new();
-            h.update(&commit);
-            h.update(&n.to_le_bytes());
+            h.update(commit);
+            h.update(n.to_le_bytes());
             hex::encode(h.finalize())
         };
 
@@ -683,6 +672,23 @@ mod tests {
             hash_fn(0),
             hash_fn(1),
             "S-03: different nonces must give different hashes"
+        );
+    }
+
+    #[test]
+    fn test_default_block_uses_current_protocol_version() {
+        let block = make_block(0);
+        assert_eq!(
+            block.protocol_version,
+            bleep_core::block::CURRENT_PROTOCOL_VERSION
+        );
+    }
+
+    #[test]
+    fn test_genesis_keeps_its_original_protocol_version() {
+        assert_eq!(
+            Block::genesis().protocol_version,
+            bleep_core::block::GENESIS_PROTOCOL_VERSION
         );
     }
 

@@ -33,7 +33,7 @@ use crate::gossip_protocol::GossipProtocol;
 use crate::message_protocol::MessageProtocol;
 use crate::onion_routing::OnionRouter;
 use crate::peer_manager::{PeerEvent, PeerManager, PeerManagerConfig};
-use crate::quantum_crypto::{Ed25519Keypair, KyberKeypair, NodeIdentity};
+use crate::quantum_crypto::NodeIdentity;
 use crate::types::{MessageType, NodeId, PeerInfo, SecureMessage};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -53,7 +53,7 @@ pub struct P2PNodeConfig {
 #[derive(Debug, Clone)]
 pub struct BootstrapPeer {
     pub addr: SocketAddr,
-    pub ed25519_pubkey: Vec<u8>,
+    pub identity_public_key: Vec<u8>,
     pub sphincs_pubkey: Vec<u8>,
 }
 
@@ -64,6 +64,33 @@ impl Default for P2PNodeConfig {
             bootstrap_peers: vec![],
             peer_manager_config: PeerManagerConfig::default(),
         }
+    }
+}
+
+impl P2PNodeConfig {
+    pub fn from_env() -> Result<Self, String> {
+        let mut config = Self::default();
+        if let Ok(addr) = std::env::var("BLEEP_P2P_LISTEN_ADDR") {
+            config.listen_addr = addr
+                .parse()
+                .map_err(|e| format!("invalid BLEEP_P2P_LISTEN_ADDR: {e}"))?;
+        }
+        if let Ok(seeds) = std::env::var("BLEEP_P2P_SEEDS") {
+            for seed in seeds
+                .split(',')
+                .map(str::trim)
+                .filter(|seed| !seed.is_empty())
+            {
+                config.bootstrap_peers.push(BootstrapPeer {
+                    addr: seed
+                        .parse()
+                        .map_err(|e| format!("invalid BLEEP_P2P_SEEDS entry '{seed}': {e}"))?,
+                    identity_public_key: vec![],
+                    sphincs_pubkey: vec![],
+                });
+            }
+        }
+        Ok(config)
     }
 }
 
@@ -79,7 +106,7 @@ pub struct P2PNode {
     pub gossip: Arc<GossipProtocol>,
     pub onion_router: Arc<OnionRouter>,
     /// Inbound messages decoded and verified by MessageProtocol.
-    inbound_rx: tokio::sync::Mutex<mpsc::Receiver<(NodeId, SecureMessage)>>,
+    inbound_rx: tokio::sync::Mutex<mpsc::Receiver<(NodeId, SecureMessage, Vec<u8>)>>,
 }
 
 impl P2PNode {
@@ -96,20 +123,13 @@ impl P2PNode {
         let (peer_manager, mut event_rx) =
             PeerManager::new(node_id.clone(), config.peer_manager_config.clone());
 
-        // Message protocol
-        let _ed_kp = Ed25519Keypair::from_bytes(
-            identity.ed_keypair.sign(b"derived").as_slice()[..32]
-                .try_into()
-                .unwrap_or(&[0u8; 32]),
-        )
-        .unwrap_or_else(|_| Ed25519Keypair::generate());
-
-        // Simpler: just generate fresh transport keys (separate from identity)
-        let transport_ed = Ed25519Keypair::generate();
-        let transport_kyber = KyberKeypair::generate();
-
-        let (message_protocol, inbound_rx) =
-            MessageProtocol::new(transport_ed, transport_kyber, peer_manager.clone());
+        let (message_protocol, inbound_rx) = MessageProtocol::new(
+            identity.identity_keypair.clone(),
+            identity.sphincs_keypair.clone(),
+            identity.kyber_keypair.clone(),
+            peer_manager.clone(),
+        );
+        message_protocol.set_advertised_addr(config.listen_addr);
 
         // Gossip
         let gossip = GossipProtocol::new(peer_manager.clone(), message_protocol.clone());
@@ -173,20 +193,46 @@ impl P2PNode {
         });
 
         // Bootstrap
-        for bp in &config.bootstrap_peers {
-            let bp_id = NodeId::from_bytes(&bp.ed25519_pubkey);
-            let peer = PeerInfo::new(
-                bp_id.clone(),
-                bp.addr,
-                bp.ed25519_pubkey.clone(),
-                bp.sphincs_pubkey.clone(),
-            );
-            peer_manager.dht().add_peer(peer).await;
-            info!(addr = %bp.addr, "Bootstrap peer registered in DHT");
-        }
+        let bootstrap_handle = if config.bootstrap_peers.is_empty() {
+            None
+        } else {
+            let seeds = config.bootstrap_peers.clone();
+            let protocol = message_protocol.clone();
+            let peer_manager = peer_manager.clone();
+            let dht = peer_manager.dht();
+            Some(tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                loop {
+                    for seed in &seeds {
+                        let connected = peer_manager
+                            .all_peers()
+                            .iter()
+                            .any(|peer| peer.addr == seed.addr && protocol.has_session(&peer.id));
+                        if connected {
+                            continue;
+                        }
+                        match protocol.establish_outbound(seed.addr).await {
+                            Ok(peer) => {
+                                if let Some(peer_info) = peer_manager.get_peer(&peer) {
+                                    dht.bootstrap(std::slice::from_ref(&peer_info)).await;
+                                }
+                                info!(addr = %seed.addr, peer = %peer, "Connected to bootstrap peer");
+                            }
+                            Err(error) => {
+                                warn!(addr = %seed.addr, %error, "Bootstrap peer connection failed; will retry")
+                            }
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }))
+        };
 
         let handle = NodeHandle {
-            tasks: vec![listen_handle, gossip_handle, dht_handle, event_handle],
+            tasks: vec![listen_handle, gossip_handle, dht_handle, event_handle]
+                .into_iter()
+                .chain(bootstrap_handle)
+                .collect(),
         };
 
         Ok((node, handle))
@@ -213,6 +259,16 @@ impl P2PNode {
 
     /// Receive the next verified inbound message (blocks until one arrives).
     pub async fn recv(&self) -> Option<(NodeId, SecureMessage)> {
+        self.inbound_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .map(|(sender_id, message, _)| (sender_id, message))
+    }
+
+    /// Receive the next authenticated inbound message with its decrypted payload.
+    pub async fn recv_with_payload(&self) -> Option<(NodeId, SecureMessage, Vec<u8>)> {
         self.inbound_rx.lock().await.recv().await
     }
 
@@ -220,17 +276,17 @@ impl P2PNode {
     pub async fn connect_peer(
         &self,
         addr: SocketAddr,
-        ed25519_pubkey: Vec<u8>,
+        identity_public_key: Vec<u8>,
         sphincs_pubkey: Vec<u8>,
         challenge: &[u8],
         sphincs_signature: &[u8],
     ) -> P2PResult<NodeId> {
-        let peer_id = NodeId::from_bytes(&ed25519_pubkey);
+        let peer_id = NodeId::from_bytes(&identity_public_key);
         self.peer_manager
             .add_peer(
                 peer_id.clone(),
                 addr,
-                ed25519_pubkey,
+                identity_public_key,
                 sphincs_pubkey,
                 challenge,
                 sphincs_signature,
@@ -250,6 +306,10 @@ impl P2PNode {
 
     pub fn healthy_peer_count(&self) -> usize {
         self.peer_manager.healthy_peers().len()
+    }
+
+    pub async fn find_closest(&self, target: &NodeId, k: usize) -> Vec<PeerInfo> {
+        self.peer_manager.find_closest(target, k).await
     }
 }
 
@@ -275,7 +335,6 @@ impl NodeHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quantum_crypto::SphincsKeypair;
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -283,6 +342,25 @@ mod tests {
         let config = P2PNodeConfig {
             listen_addr: format!("127.0.0.1:{port}").parse().unwrap(),
             bootstrap_peers: vec![],
+            peer_manager_config: PeerManagerConfig::default(),
+        };
+        P2PNode::start(config).await.unwrap()
+    }
+
+    async fn start_bootstrap_test_node(
+        port: u16,
+        seed_ports: &[u16],
+    ) -> (Arc<P2PNode>, NodeHandle) {
+        let config = P2PNodeConfig {
+            listen_addr: format!("127.0.0.1:{port}").parse().unwrap(),
+            bootstrap_peers: seed_ports
+                .iter()
+                .map(|seed_port| BootstrapPeer {
+                    addr: format!("127.0.0.1:{seed_port}").parse().unwrap(),
+                    identity_public_key: vec![],
+                    sphincs_pubkey: vec![],
+                })
+                .collect(),
             peer_manager_config: PeerManagerConfig::default(),
         };
         P2PNode::start(config).await.unwrap()
@@ -314,15 +392,16 @@ mod tests {
         let (node_a, handle_a) = start_test_node(17702).await;
         let (node_b, handle_b) = start_test_node(17703).await;
 
-        let b_ed_pk = node_b.identity.ed_keypair.public_key_bytes();
+        let b_identity_pk = node_b.identity.identity_keypair.public_key_bytes();
         let b_sphincs_pk = node_b.identity.sphincs_keypair.public_key.0.clone();
         let challenge = b"handshake-test-challenge";
         let sig = node_b.make_identity_proof(challenge).unwrap();
+        let expected_peer_id = NodeId::from_bytes(&b_identity_pk);
 
         let peer_id = node_a
             .connect_peer(
                 "127.0.0.1:17703".parse().unwrap(),
-                b_ed_pk,
+                b_identity_pk,
                 b_sphincs_pk,
                 challenge,
                 &sig,
@@ -330,9 +409,121 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(peer_id, expected_peer_id);
         assert_eq!(node_a.peer_count(), 1);
         handle_a.shutdown().await;
         handle_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_bootstrap_peer_is_dialed_and_admitted() {
+        let (node_b, handle_b) = start_test_node(17706).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let config = P2PNodeConfig {
+            listen_addr: "127.0.0.1:17707".parse().unwrap(),
+            bootstrap_peers: vec![BootstrapPeer {
+                addr: "127.0.0.1:17706".parse().unwrap(),
+                identity_public_key: vec![],
+                sphincs_pubkey: vec![],
+            }],
+            peer_manager_config: PeerManagerConfig::default(),
+        };
+        let (node_a, handle_a) = P2PNode::start(config).await.unwrap();
+
+        timeout(Duration::from_secs(30), async {
+            loop {
+                if node_a.peer_count() == 1 && node_b.peer_count() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("bootstrap peer should be admitted through the outbound handshake");
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if node_b.peer_count() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("bootstrap peer should be admitted on the accepting node");
+
+        assert_eq!(node_b.peer_count(), 1);
+        let closest = node_a.peer_manager.find_closest(&node_b.node_id, 1).await;
+        assert_eq!(closest.first().map(|peer| &peer.id), Some(&node_b.node_id));
+
+        handle_a.shutdown().await;
+        handle_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_three_nodes_exchange_authenticated_gossip() {
+        let node1_port = 17710;
+        let (node1, handle1) = start_test_node(node1_port).await;
+        let node2_port = 17711;
+        let (node2, handle2) = start_bootstrap_test_node(node2_port, &[node1_port]).await;
+        let (node3, handle3) = start_bootstrap_test_node(17712, &[node1_port, node2_port]).await;
+
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let connected = node1.peer_count() == 2
+                    && node2.peer_count() == 2
+                    && node3.peer_count() == 2
+                    && node1.message_protocol.has_session(&node2.node_id)
+                    && node1.message_protocol.has_session(&node3.node_id)
+                    && node2.message_protocol.has_session(&node1.node_id)
+                    && node2.message_protocol.has_session(&node3.node_id)
+                    && node3.message_protocol.has_session(&node1.node_id)
+                    && node3.message_protocol.has_session(&node2.node_id);
+                if connected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("all three nodes should establish authenticated sessions");
+
+        let messages = [
+            (MessageType::Transaction, b"transaction payload".as_slice()),
+            (MessageType::Block, b"block payload".as_slice()),
+            (
+                MessageType::SigAvailability,
+                b"signature availability payload".as_slice(),
+            ),
+        ];
+        let nodes = [&node1, &node2, &node3];
+        for (source_index, source) in nodes.iter().enumerate() {
+            for (message_type, payload) in &messages {
+                source.broadcast(message_type.clone(), payload.to_vec());
+
+                for (receiver_index, receiver) in nodes.iter().enumerate() {
+                    if source_index == receiver_index {
+                        continue;
+                    }
+
+                    let (sender_id, message, plaintext) =
+                        timeout(Duration::from_secs(10), receiver.recv_with_payload())
+                            .await
+                            .expect("peer should receive authenticated gossip")
+                            .expect("inbound channel should remain open");
+
+                    assert_eq!(sender_id, source.node_id);
+                    assert_eq!(message.sender_id, source.node_id);
+                    assert_eq!(message.message_type, *message_type);
+                    assert_eq!(plaintext, *payload);
+                }
+            }
+        }
+
+        handle1.shutdown().await;
+        handle2.shutdown().await;
+        handle3.shutdown().await;
     }
 
     #[tokio::test]
@@ -346,7 +537,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_accepts_tcp_connections() {
-        let (node, handle) = start_test_node(17705).await;
+        let (_node, handle) = start_test_node(17705).await;
         // Just verify the port is bound
         let result = timeout(
             Duration::from_millis(200),

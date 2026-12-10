@@ -30,7 +30,7 @@ use bleep_connect_types::{
 #[derive(Debug, Clone)]
 pub struct VerifierNode {
     pub node_id: [u8; 32],
-    pub public_key: [u8; 32],
+    pub public_key: Vec<u8>,
     pub client: ClientImplementation,
     pub endpoint: String,
     pub tee_enabled: bool,
@@ -38,7 +38,7 @@ pub struct VerifierNode {
 
 impl VerifierNode {
     pub fn new(
-        public_key: [u8; 32],
+        public_key: Vec<u8>,
         client: ClientImplementation,
         endpoint: String,
         tee_enabled: bool,
@@ -516,7 +516,7 @@ mod tests {
     use bleep_connect_commitment_chain::{CommitmentChain, Validator};
     use tempfile::tempdir;
 
-    async fn make_layer2() -> Layer2FullNode {
+    async fn make_layer2(endpoint: String) -> Layer2FullNode {
         let dir = tempdir().unwrap();
         let kp = ClassicalKeyPair::generate();
         let v = Validator::new(kp.public_key_bytes(), 1_000_000);
@@ -530,12 +530,7 @@ mod tests {
             ClientImplementation::Erigon,
         ] {
             let kp = ClassicalKeyPair::generate();
-            let node = VerifierNode::new(
-                kp.public_key_bytes(),
-                client,
-                "http://localhost".into(),
-                true,
-            );
+            let node = VerifierNode::new(kp.public_key_bytes(), client, endpoint.clone(), true);
             layer2.add_verifier_node(node, kp).await;
         }
         layer2
@@ -543,11 +538,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_verification() {
-        let layer2 = make_layer2().await;
-        assert_eq!(layer2.verifier_node_count().await, 3);
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
 
-        let intent_id = sha256(b"high-value-transfer");
-        // Compute what the consensus state root should be (deterministic)
         let expected_root = sha256(
             &[
                 ChainId::Ethereum.to_u32().to_be_bytes().as_slice(),
@@ -556,6 +550,46 @@ mod tests {
             ]
             .concat(),
         );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let response_root = hex::encode(expected_root);
+        let server = thread::spawn(move || {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"stateRoot":"0x{}"}}}}"#,
+                response_root
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(stream);
+                let mut request_line = String::new();
+                request.read_line(&mut request_line).unwrap();
+                let mut content_length = 0;
+                loop {
+                    let mut header = String::new();
+                    if request.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                }
+                let mut body = vec![0; content_length];
+                request.read_exact(&mut body).unwrap();
+                let mut stream = request.into_inner();
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let layer2 = make_layer2(endpoint).await;
+        assert_eq!(layer2.verifier_node_count().await, 3);
+
+        let intent_id = sha256(b"high-value-transfer");
 
         let req_id = layer2
             .request_verification(ChainId::Ethereum, 42, intent_id, expected_root)
@@ -565,6 +599,7 @@ mod tests {
         let result = layer2.verify(req_id).await.unwrap();
         assert!(result.consensus_reached);
         assert_eq!(result.verifier_nodes.len(), 3);
+        server.join().unwrap();
     }
 
     #[tokio::test]

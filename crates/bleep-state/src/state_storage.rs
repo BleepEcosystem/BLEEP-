@@ -12,7 +12,6 @@ impl SphincsPlus {
     }
 }
 use crate::ai::anomaly_detector::detect_state_anomalies;
-use crate::crypto::zk_snarks::verify_proof; // ZKP verification for state integrity
 use crate::shard_manager::ShardManager; // Sharding module
 use crate::state_merkle::calculate_merkle_root; // Import optimized Merkle Tree
 use crate::transaction::Transaction;
@@ -66,27 +65,29 @@ impl BlockchainState {
         self.merkle_root = calculate_merkle_root(&state_data);
 
         // AI-Powered anomaly detection for security
-        if detect_state_anomalies(&self) {
+        if detect_state_anomalies(self) {
             panic!("State anomaly detected! Potential attack detected.");
         }
     }
 
     /// **Quantum-secure encryption of blockchain state**
     pub fn encrypt_state(&self, kyber: &Kyber) -> Vec<u8> {
-        let serialized = bincode::serde::encode_to_vec(self, bincode::config::standard()).expect("Serialization failed");
+        let serialized = bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .expect("Serialization failed");
         kyber.encrypt(&serialized)
     }
 
     /// **Quantum-secure decryption of blockchain state**
     pub fn decrypt_state(encrypted_data: &[u8], sphincs: &SphincsPlus) -> Self {
         let decrypted = sphincs.decrypt(encrypted_data);
-        bincode::serde::decode_from_slice::<Self, _>(&decrypted, bincode::config::standard()).map(|(v, _)| v).expect("Deserialization failed")
+        bincode::serde::decode_from_slice::<Self, _>(&decrypted, bincode::config::standard())
+            .map(|(v, _)| v)
+            .expect("Deserialization failed")
     }
 
-    /// **Verifies a transaction using ZKP**
-    pub fn verify_transaction_zkp(&self, transaction: &Transaction, proof: &[u8]) -> bool {
-        verify_proof(proof)
-            && self.balances.get(&transaction.from).cloned().unwrap_or(0) >= transaction.amount
+    /// Reject ZKP transaction checks until a real verifier is wired in.
+    pub fn verify_transaction_zkp(&self, _transaction: &Transaction, _proof: &[u8]) -> bool {
+        false
     }
 
     /// **Retrieves account balance**
@@ -96,7 +97,8 @@ impl BlockchainState {
 
     /// **Generates a cryptographic fingerprint of the state**
     pub fn compute_fingerprint(&self) -> String {
-        let serialized_state = bincode::serde::encode_to_vec(self, bincode::config::standard()).expect("Serialization failed");
+        let serialized_state = bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .expect("Serialization failed");
         hex::encode(blake3_hash(&serialized_state).as_bytes())
     }
 
@@ -113,4 +115,3 @@ pub mod ai {
         pub fn detect_state_anomalies() {}
     }
 }
-// pub mod crypto { pub fn blake3() {} pub mod zk_snarks { pub fn verify_proof() {} } }

@@ -6,8 +6,11 @@
 //!   - Snapshot / restore for crash recovery
 //!   - In-memory write-back cache for hot-path performance
 
+use serde::de::DeserializeOwned;
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::state_merkle::SparseMerkleTrie;
@@ -20,13 +23,22 @@ pub enum StateError {
     Storage(String),
     #[error("Serialisation error: {0}")]
     Serialisation(String),
+    #[error("Snapshot error: {0}")]
+    Snapshot(String),
 }
 
 pub type StateResult<T> = Result<T, StateError>;
 
 // On-disk key prefixes
 const PREFIX_ACCOUNT: &[u8] = b"acct:";
+const PREFIX_BLOCK: &[u8] = b"chain:block:";
+const PREFIX_APPLICATION: &[u8] = b"app:";
 const KEY_HEIGHT: &[u8] = b"sys:block_height";
+const KEY_CHAIN_ID: &[u8] = b"chain:id";
+const KEY_TIP_HASH: &[u8] = b"chain:tip_hash";
+const SNAPSHOT_MANIFEST: &str = "bleep-snapshot-manifest.json";
+const SNAPSHOT_TRIE: &str = "bleep-state-trie.bin";
+const TRANSACTION_REPLAY_WINDOW_SECS: u64 = 30;
 
 /// Persisted account record.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -34,6 +46,32 @@ pub struct AccountState {
     pub balance: u128,
     pub nonce: u64,
     pub code_hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CanonicalBlockRecord {
+    index: u64,
+    block_hash: String,
+    previous_hash: String,
+    chain_id: String,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct SnapshotManifest {
+    version: u32,
+    chain_id: String,
+    block_height: u64,
+    state_root: String,
+    db_checksum: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CanonicalTransfer {
+    pub sender: String,
+    pub receiver: String,
+    pub amount: u64,
+    pub nonce: u64,
 }
 
 impl AccountState {
@@ -55,11 +93,19 @@ struct CacheEntry {
     dirty: bool,
 }
 
+#[derive(Clone)]
+pub struct StateCheckpoint {
+    cache: HashMap<String, CacheEntry>,
+    block_height: u64,
+    trie: SparseMerkleTrie,
+}
+
 // ── StateManager ─────────────────────────────────────────────────────────────
 
 /// Top-level state manager with RocksDB persistence + SparseMerkleTrie state root.
 pub struct StateManager {
     db: rocksdb::DB,
+    db_path: PathBuf,
     cache: HashMap<String, CacheEntry>,
     block_height: u64,
     /// Sprint 3: Sparse Merkle Trie for O(1)-amortised cryptographic state root.
@@ -71,12 +117,14 @@ impl StateManager {
 
     /// Open (or create) a RocksDB database at `path`.
     pub fn open<P: AsRef<Path>>(path: P) -> StateResult<Self> {
+        let db_path = path.as_ref().to_path_buf();
         let mut opts = rocksdb::Options::default();
         opts.create_if_missing(true);
         opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
         opts.set_max_open_files(512);
 
-        let db = rocksdb::DB::open(&opts, path).map_err(|e| StateError::Storage(e.to_string()))?;
+        let db =
+            rocksdb::DB::open(&opts, &db_path).map_err(|e| StateError::Storage(e.to_string()))?;
 
         let block_height = match db.get(KEY_HEIGHT) {
             Ok(Some(v)) => {
@@ -91,12 +139,15 @@ impl StateManager {
         };
 
         log::info!("[StateManager] Opened DB — block_height={}", block_height);
-        Ok(Self {
+        let mut state = Self {
             db,
+            db_path,
             cache: HashMap::new(),
             block_height,
             trie: SparseMerkleTrie::new(),
-        })
+        };
+        state.rebuild_trie_from_db()?;
+        Ok(state)
     }
 
     /// In-memory (temp dir). Panics only if the OS temp dir is unusable.
@@ -146,15 +197,305 @@ impl StateManager {
         self.block_height
     }
 
-    /// Advance block counter, sync dirty accounts into trie, flush to RocksDB.
-    ///
-    /// Write-batching is used here: all pending account updates are kept in
-    /// memory until block completion, then persisted in a single RocksDB batch.
-    pub fn advance_block(&mut self) {
-        self.block_height += 1;
-        if let Err(e) = self.commit_block() {
-            log::error!("[StateManager] flush failed on advance_block: {}", e);
+    /// Read application-owned metadata without adding it to the account state root.
+    pub fn get_application_data(&self, key: &str) -> StateResult<Option<Vec<u8>>> {
+        let db_key = [PREFIX_APPLICATION, key.as_bytes()].concat();
+        self.db
+            .get(db_key)
+            .map(|value| value.map(|bytes| bytes.to_vec()))
+            .map_err(|error| StateError::Storage(error.to_string()))
+    }
+
+    /// Persist application-owned metadata independently of canonical account state.
+    pub fn put_application_data(&mut self, key: &str, value: &[u8]) -> StateResult<()> {
+        let db_key = [PREFIX_APPLICATION, key.as_bytes()].concat();
+        self.db
+            .put(db_key, value)
+            .map_err(|error| StateError::Storage(error.to_string()))
+    }
+
+    /// Capture in-memory state so an uncommitted block proposal can be undone.
+    pub fn checkpoint(&self) -> StateCheckpoint {
+        StateCheckpoint {
+            cache: self.cache.clone(),
+            block_height: self.block_height,
+            trie: self.trie.clone(),
         }
+    }
+
+    /// Restore a checkpoint after a proposal fails before its durable commit.
+    pub fn restore_checkpoint(&mut self, checkpoint: StateCheckpoint) {
+        self.cache = checkpoint.cache;
+        self.block_height = checkpoint.block_height;
+        self.trie = checkpoint.trie;
+    }
+
+    /// Legacy state-only checkpoint.
+    ///
+    /// A height cannot advance without the corresponding canonical block. Live
+    /// consensus must use `persist_canonical_block` or `apply_canonical_block`.
+    #[deprecated(note = "advance canonical height by committing its block")]
+    pub fn advance_block(&mut self) {
+        if let Err(e) = self.commit_block() {
+            log::error!("[StateManager] legacy state checkpoint failed: {}", e);
+        }
+    }
+
+    /// Persist a locally produced canonical block with current account changes.
+    ///
+    /// The block, account cache, chain ID, tip hash, and height share one
+    /// RocksDB WriteBatch. The caller must have validated and applied the
+    /// block's execution effects to this StateManager before calling.
+    pub fn persist_canonical_block<T: serde::Serialize>(
+        &mut self,
+        block: &T,
+        index: u64,
+        block_hash: &str,
+        previous_hash: &str,
+        chain_id: &str,
+        genesis_hash: &str,
+    ) -> StateResult<()> {
+        self.check_next_canonical_block(index, previous_hash, chain_id, genesis_hash)?;
+        self.block_height = index;
+        self.sync_trie();
+        if let Err(e) =
+            self.flush_with_canonical_block(block, index, block_hash, previous_hash, chain_id)
+        {
+            self.block_height = index.saturating_sub(1);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Validate, execute, and atomically persist an inbound canonical block.
+    ///
+    /// The header's expected post-state root is compared against the trie root
+    /// after all transfers have been applied and before any block data is flushed.
+    pub fn apply_canonical_block<T: serde::Serialize>(
+        &mut self,
+        block: &T,
+        index: u64,
+        block_hash: &str,
+        previous_hash: &str,
+        chain_id: &str,
+        genesis_hash: &str,
+        expected_post_state_root: &str,
+        transfers: &[CanonicalTransfer],
+    ) -> StateResult<()> {
+        self.check_next_canonical_block(index, previous_hash, chain_id, genesis_hash)?;
+
+        let original_cache = self.cache.clone();
+        let original_trie = self.trie.clone();
+        for transfer in transfers {
+            if self.get_nonce(&transfer.sender) != transfer.nonce
+                || !self.apply_transfer_with_nonce(
+                    &transfer.sender,
+                    &transfer.receiver,
+                    transfer.amount as u128,
+                    transfer.nonce,
+                )
+            {
+                self.cache = original_cache.clone();
+                return Err(StateError::Storage(format!(
+                    "block {} transaction state transition rejected for {}",
+                    index, transfer.sender
+                )));
+            }
+        }
+
+        let actual_post_state_root = hex::encode(self.state_root());
+        if actual_post_state_root != expected_post_state_root {
+            self.cache = original_cache;
+            self.trie = original_trie;
+            return Err(StateError::Storage(format!(
+                "block {} post-state root mismatch: expected {}, computed {}",
+                index, expected_post_state_root, actual_post_state_root
+            )));
+        }
+
+        self.block_height = index;
+        self.sync_trie();
+        if let Err(e) =
+            self.flush_with_canonical_block(block, index, block_hash, previous_hash, chain_id)
+        {
+            self.block_height = index.saturating_sub(1);
+            self.cache = original_cache;
+            self.trie = original_trie;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Load persisted non-genesis blocks and verify the canonical chain index,
+    /// parent links, chain ID, and persisted tip metadata.
+    pub fn load_canonical_blocks<T, F>(
+        &self,
+        chain_id: &str,
+        genesis_hash: &str,
+        block_hash: F,
+    ) -> StateResult<Vec<T>>
+    where
+        T: DeserializeOwned,
+        F: Fn(&T) -> String,
+    {
+        let stored_chain_id = self
+            .db
+            .get(KEY_CHAIN_ID)
+            .map_err(|e| StateError::Storage(e.to_string()))?;
+        let stored_tip = self
+            .db
+            .get(KEY_TIP_HASH)
+            .map_err(|e| StateError::Storage(e.to_string()))?;
+        let mut records: Vec<CanonicalBlockRecord> = Vec::new();
+        let mut blocks = Vec::new();
+        for item in self.db.prefix_iterator(PREFIX_BLOCK) {
+            let (key, value) = item.map_err(|e| StateError::Storage(e.to_string()))?;
+            if !key.starts_with(PREFIX_BLOCK) {
+                break;
+            }
+            let record: CanonicalBlockRecord = serde_json::from_slice(&value)
+                .map_err(|e| StateError::Serialisation(e.to_string()))?;
+            let expected_index = records.len() as u64 + 1;
+            let expected_key =
+                [PREFIX_BLOCK, format!("{:020}", expected_index).as_bytes()].concat();
+            let expected_parent = records
+                .last()
+                .map(|record| record.block_hash.clone())
+                .unwrap_or_else(|| genesis_hash.to_string());
+            if key.as_ref() != expected_key
+                || record.index != expected_index
+                || record.previous_hash != expected_parent
+                || record.chain_id != chain_id
+            {
+                return Err(StateError::Storage(format!(
+                    "persisted canonical block sequence is invalid at height {}",
+                    record.index
+                )));
+            }
+            let block: T = serde_json::from_slice(&record.body)
+                .map_err(|e| StateError::Serialisation(e.to_string()))?;
+            if record.block_hash != block_hash(&block) {
+                return Err(StateError::Storage(format!(
+                    "persisted canonical block hash does not match body at height {}",
+                    record.index
+                )));
+            }
+            blocks.push(block);
+            records.push(record);
+        }
+
+        if self.block_height == 0 {
+            if !blocks.is_empty() || stored_chain_id.is_some() || stored_tip.is_some() {
+                return Err(StateError::Storage(
+                    "persisted canonical chain metadata is inconsistent at height zero".into(),
+                ));
+            }
+            return Ok(blocks);
+        }
+
+        if stored_chain_id.as_deref() != Some(chain_id.as_bytes()) {
+            return Err(StateError::Storage(
+                "persisted chain ID does not match configured chain ID".into(),
+            ));
+        }
+        let expected_tip = records.last().map(|record| record.block_hash.as_str());
+        if records.len() as u64 != self.block_height
+            || expected_tip
+                != stored_tip
+                    .as_deref()
+                    .and_then(|v| std::str::from_utf8(v).ok())
+        {
+            return Err(StateError::Storage(format!(
+                "persisted block history does not match state height {}",
+                self.block_height
+            )));
+        }
+        Ok(blocks)
+    }
+
+    fn check_next_canonical_block(
+        &self,
+        index: u64,
+        previous_hash: &str,
+        chain_id: &str,
+        genesis_hash: &str,
+    ) -> StateResult<()> {
+        let expected_height = self
+            .block_height
+            .checked_add(1)
+            .ok_or_else(|| StateError::Storage("canonical block height overflow".into()))?;
+        if index != expected_height {
+            return Err(StateError::Storage(format!(
+                "canonical block height mismatch: expected {}, got {}",
+                expected_height, index
+            )));
+        }
+
+        let stored_chain_id = self
+            .db
+            .get(KEY_CHAIN_ID)
+            .map_err(|e| StateError::Storage(e.to_string()))?;
+        if stored_chain_id
+            .as_deref()
+            .is_some_and(|id| id != chain_id.as_bytes())
+        {
+            return Err(StateError::Storage(
+                "refusing to append block from a different chain ID".into(),
+            ));
+        }
+
+        let stored_tip = self
+            .db
+            .get(KEY_TIP_HASH)
+            .map_err(|e| StateError::Storage(e.to_string()))?;
+        let expected_parent = stored_tip
+            .as_deref()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .unwrap_or(genesis_hash);
+        if previous_hash != expected_parent {
+            return Err(StateError::Storage(format!(
+                "canonical block {} does not extend the persisted tip",
+                index
+            )));
+        }
+        Ok(())
+    }
+
+    fn flush_with_canonical_block<T: serde::Serialize>(
+        &self,
+        block: &T,
+        index: u64,
+        block_hash: &str,
+        previous_hash: &str,
+        chain_id: &str,
+    ) -> StateResult<()> {
+        let block_key = [PREFIX_BLOCK, format!("{:020}", index).as_bytes()].concat();
+        let record = CanonicalBlockRecord {
+            index,
+            block_hash: block_hash.to_string(),
+            previous_hash: previous_hash.to_string(),
+            chain_id: chain_id.to_string(),
+            body: serde_json::to_vec(block)
+                .map_err(|e| StateError::Serialisation(e.to_string()))?,
+        };
+        let block_value =
+            serde_json::to_vec(&record).map_err(|e| StateError::Serialisation(e.to_string()))?;
+        let mut batch = rocksdb::WriteBatch::default();
+        for (addr, entry) in &self.cache {
+            if entry.dirty {
+                let value = serde_json::to_vec(&entry.state)
+                    .map_err(|e| StateError::Serialisation(e.to_string()))?;
+                batch.put(account_key(addr), value);
+            }
+        }
+        batch.put(KEY_HEIGHT, index.to_le_bytes());
+        batch.put(KEY_CHAIN_ID, chain_id.as_bytes());
+        batch.put(KEY_TIP_HASH, block_hash.as_bytes());
+        batch.put(block_key, block_value);
+        self.db
+            .write(batch)
+            .map_err(|e| StateError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     /// Commit all pending in-memory state changes for the current block.
@@ -190,19 +531,195 @@ impl StateManager {
 
     // ── Snapshot / restore ───────────────────────────────────────────────────
 
-    pub fn create_snapshot(&mut self) -> StateResult<()> {
+    /// Flushes state and writes a RocksDB checkpoint, serialized trie, and
+    /// integrity manifest to a unique sibling directory.
+    pub fn create_snapshot(&mut self) -> StateResult<PathBuf> {
         self.sync_trie();
-        self.flush_internal()
+        self.flush_internal()?;
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StateError::Storage(e.to_string()))?;
+        self.db
+            .flush()
+            .map_err(|e| StateError::Storage(e.to_string()))?;
+
+        let chain_id = match self
+            .db
+            .get(KEY_CHAIN_ID)
+            .map_err(|e| StateError::Storage(e.to_string()))?
+        {
+            Some(value) => std::str::from_utf8(&value)
+                .map_err(|e| StateError::Snapshot(format!("invalid stored chain ID: {e}")))?
+                .to_owned(),
+            None if self.block_height == 0 => std::env::var("BLEEP_CHAIN_ID")
+                .unwrap_or_else(|_| bleep_crypto::DEFAULT_CHAIN_ID.to_string()),
+            None => {
+                return Err(StateError::Snapshot(
+                    "non-genesis state is missing its chain ID".into(),
+                ));
+            }
+        };
+        let root = hex::encode(self.trie.root());
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| StateError::Snapshot(e.to_string()))?
+            .as_nanos();
+        let db_name = self
+            .db_path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("bleep-state"))
+            .to_string_lossy();
+        let parent = self
+            .db_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let snapshot_path = parent.join(format!(
+            "{db_name}.snapshot-{}-{timestamp}",
+            self.block_height
+        ));
+        if snapshot_path.exists() {
+            return Err(StateError::Snapshot(format!(
+                "snapshot destination already exists: {}",
+                snapshot_path.display()
+            )));
+        }
+
+        let checkpoint = rocksdb::checkpoint::Checkpoint::new(&self.db)
+            .map_err(|e| StateError::Snapshot(e.to_string()))?;
+        if let Err(error) = checkpoint.create_checkpoint(&snapshot_path) {
+            return Err(StateError::Snapshot(error.to_string()));
+        }
+
+        let snapshot_result = (|| {
+            let trie_bytes = bincode::serde::encode_to_vec(&self.trie, bincode::config::standard())
+                .map_err(|e| StateError::Serialisation(e.to_string()))?;
+            let mut trie_file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(snapshot_path.join(SNAPSHOT_TRIE))
+                .map_err(|e| StateError::Snapshot(e.to_string()))?;
+            trie_file
+                .write_all(&trie_bytes)
+                .and_then(|()| trie_file.sync_all())
+                .map_err(|e| StateError::Snapshot(e.to_string()))?;
+
+            let manifest = SnapshotManifest {
+                version: 1,
+                chain_id,
+                block_height: self.block_height,
+                state_root: root,
+                db_checksum: snapshot_db_checksum(&snapshot_path)?,
+            };
+            let manifest_path = snapshot_path.join(SNAPSHOT_MANIFEST);
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(manifest_path)
+                .map_err(|e| StateError::Snapshot(e.to_string()))?;
+            let bytes = serde_json::to_vec(&manifest)
+                .map_err(|e| StateError::Serialisation(e.to_string()))?;
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| StateError::Snapshot(e.to_string()))
+        })();
+        if let Err(error) = snapshot_result {
+            let _ = fs::remove_dir_all(&snapshot_path);
+            return Err(error);
+        }
+        Ok(snapshot_path)
     }
 
-    pub fn restore_snapshot(_path: &str) -> StateResult<Self> {
-        log::warn!("[StateManager] WAL-based restore is Sprint 4");
-        Ok(Self::new())
+    /// Restores a verified snapshot for the configured chain ID.
+    pub fn restore_snapshot(path: &str) -> StateResult<Self> {
+        let chain_id = std::env::var("BLEEP_CHAIN_ID")
+            .unwrap_or_else(|_| bleep_crypto::DEFAULT_CHAIN_ID.to_string());
+        Self::restore_snapshot_for_chain(path, &chain_id)
+    }
+
+    /// Restores a snapshot only when its checksum, height, trie, and chain ID
+    /// match the snapshot metadata and configured chain.
+    pub fn restore_snapshot_for_chain(path: &str, expected_chain_id: &str) -> StateResult<Self> {
+        let snapshot_path = Path::new(path);
+        if !snapshot_path.is_dir() {
+            return Err(StateError::Snapshot(format!(
+                "snapshot directory does not exist: {}",
+                snapshot_path.display()
+            )));
+        }
+        let manifest_path = snapshot_path.join(SNAPSHOT_MANIFEST);
+        let manifest_bytes = fs::read(&manifest_path)
+            .map_err(|e| StateError::Snapshot(format!("cannot read snapshot manifest: {e}")))?;
+        let manifest: SnapshotManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| StateError::Snapshot(format!("invalid snapshot manifest: {e}")))?;
+        if manifest.version != 1 {
+            return Err(StateError::Snapshot(format!(
+                "unsupported snapshot version {}",
+                manifest.version
+            )));
+        }
+        if manifest.chain_id != expected_chain_id {
+            return Err(StateError::Snapshot(format!(
+                "snapshot chain ID '{}' does not match configured chain ID '{}'",
+                manifest.chain_id, expected_chain_id
+            )));
+        }
+        let actual_checksum = snapshot_db_checksum(snapshot_path)?;
+        if actual_checksum != manifest.db_checksum {
+            return Err(StateError::Snapshot(
+                "snapshot checksum verification failed".into(),
+            ));
+        }
+
+        let mut state = Self::open(snapshot_path)?;
+        if state.block_height != manifest.block_height {
+            return Err(StateError::Snapshot(format!(
+                "snapshot block height mismatch: manifest {}, database {}",
+                manifest.block_height, state.block_height
+            )));
+        }
+        let stored_chain_id = state
+            .db
+            .get(KEY_CHAIN_ID)
+            .map_err(|e| StateError::Storage(e.to_string()))?;
+        if stored_chain_id
+            .as_deref()
+            .is_some_and(|chain_id| chain_id != manifest.chain_id.as_bytes())
+            || (state.block_height > 0 && stored_chain_id.is_none())
+        {
+            return Err(StateError::Snapshot(
+                "snapshot database chain ID does not match its manifest".into(),
+            ));
+        }
+        let trie_bytes = fs::read(snapshot_path.join(SNAPSHOT_TRIE))
+            .map_err(|e| StateError::Snapshot(format!("cannot read snapshot trie: {e}")))?;
+        let (mut snapshot_trie, bytes_read): (SparseMerkleTrie, usize) =
+            bincode::serde::decode_from_slice(&trie_bytes, bincode::config::standard())
+                .map_err(|e| StateError::Snapshot(format!("invalid snapshot trie: {e}")))?;
+        if bytes_read != trie_bytes.len()
+            || hex::encode(snapshot_trie.root()) != manifest.state_root
+        {
+            return Err(StateError::Snapshot(
+                "snapshot trie verification failed".into(),
+            ));
+        }
+        let actual_root = hex::encode(state.state_root());
+        if actual_root != manifest.state_root {
+            return Err(StateError::Snapshot(
+                "snapshot state root verification failed".into(),
+            ));
+        }
+        state.trie = snapshot_trie;
+        Ok(state)
     }
 
     // ── Apply transactions ────────────────────────────────────────────────────
 
-    /// Debit sender, credit receiver. Returns false if insufficient balance.
+    /// Apply a fresh transfer with the sender's exact next nonce.
+    ///
+    /// Timestamps use the same ±30 second replay window as authenticated P2P
+    /// messages. Historical canonical blocks use `apply_transfer_with_nonce`
+    /// after consensus validation instead of this wall-clock check.
     ///
     /// ## S-06 Fix: checked arithmetic throughout
     ///
@@ -211,7 +728,55 @@ impl StateManager {
     /// arithmetic now uses `checked_sub` / `checked_add`.  Any overflow
     /// (impossible at realistic balances but incorrect in a state machine)
     /// causes a logged rejection rather than silent corruption.
-    pub fn apply_transfer(&mut self, sender: &str, receiver: &str, amount: u128) -> bool {
+    pub fn apply_transfer(
+        &mut self,
+        sender: &str,
+        receiver: &str,
+        amount: u128,
+        nonce: u64,
+        timestamp: u64,
+    ) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.abs_diff(timestamp) > TRANSACTION_REPLAY_WINDOW_SECS {
+            log::warn!(
+                "[StateManager] apply_transfer: timestamp outside replay window (tx={}, now={})",
+                timestamp,
+                now
+            );
+            return false;
+        }
+
+        self.apply_transfer_with_nonce(sender, receiver, amount, nonce)
+    }
+
+    fn apply_transfer_with_nonce(
+        &mut self,
+        sender: &str,
+        receiver: &str,
+        amount: u128,
+        nonce: u64,
+    ) -> bool {
+        let current_nonce = self.get_nonce(sender);
+        if nonce != current_nonce {
+            log::warn!(
+                "[StateManager] apply_transfer: invalid nonce for {} (expected {}, got {})",
+                sender,
+                current_nonce,
+                nonce
+            );
+            return false;
+        }
+        let Some(next_nonce) = current_nonce.checked_add(1) else {
+            log::error!(
+                "[StateManager] apply_transfer: nonce overflow for {}",
+                sender
+            );
+            return false;
+        };
+
         if amount == 0 {
             log::warn!("[StateManager] apply_transfer: zero-amount rejected");
             return false;
@@ -251,7 +816,9 @@ impl StateManager {
 
         self.set_balance(sender, new_sender_bal);
         self.set_balance(receiver, new_recv_bal);
-        self.increment_nonce(sender);
+        let sender_entry = self.cache_entry(sender);
+        sender_entry.state.nonce = next_nonce;
+        sender_entry.dirty = true;
         true
     }
 
@@ -298,12 +865,36 @@ impl StateManager {
         Ok(new_bal)
     }
 
-    /// Compute total circulating supply by summing all cached account balances.
+    /// Compute total circulating supply from the canonical account set.
     ///
-    /// This is O(n) in the number of cached accounts.  For production use at
-    /// scale, maintain a running total in a dedicated `sys:total_supply` key.
+    /// This must reflect both persisted account entries and any dirty values in
+    /// the in-memory cache, so a restart or a cache flush cannot silently
+    /// undercount supply.
     pub fn total_supply(&self) -> u128 {
-        self.cache.values().map(|e| e.state.balance).sum()
+        let mut balances = HashMap::new();
+
+        for item in self.db.prefix_iterator(PREFIX_ACCOUNT) {
+            let Ok((key, value)) = item else {
+                continue;
+            };
+            if !key.starts_with(PREFIX_ACCOUNT) {
+                break;
+            }
+
+            let Ok(addr) = std::str::from_utf8(&key[PREFIX_ACCOUNT.len()..]) else {
+                continue;
+            };
+            let Ok(acct) = serde_json::from_slice::<AccountState>(&value) else {
+                continue;
+            };
+            balances.insert(addr.to_string(), acct.balance);
+        }
+
+        for (addr, entry) in &self.cache {
+            balances.insert(addr.clone(), entry.state.balance);
+        }
+
+        balances.values().copied().sum()
     }
 
     /// Export account balances from persistent storage and in-memory cache.
@@ -315,16 +906,14 @@ impl StateManager {
         let prefix = PREFIX_ACCOUNT;
         let iter = self.db.prefix_iterator(prefix);
 
-        for item in iter {
-            if let Ok((k, v)) = item {
-                if !k.starts_with(prefix) {
-                    break;
-                }
-                if let Ok(addr) = std::str::from_utf8(&k[prefix.len()..]) {
-                    if let Ok(acct) = serde_json::from_slice::<AccountState>(&v) {
-                        if acct.balance > 0 {
-                            balances.insert(addr.to_string(), acct.balance);
-                        }
+        for (k, v) in iter.flatten() {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            if let Ok(addr) = std::str::from_utf8(&k[prefix.len()..]) {
+                if let Ok(acct) = serde_json::from_slice::<AccountState>(&v) {
+                    if acct.balance > 0 {
+                        balances.insert(addr.to_string(), acct.balance);
                     }
                 }
             }
@@ -439,6 +1028,65 @@ impl Default for StateManager {
     }
 }
 
+fn snapshot_db_checksum(snapshot_path: &Path) -> StateResult<String> {
+    fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) -> StateResult<()> {
+        for entry in fs::read_dir(directory)
+            .map_err(|e| StateError::Snapshot(format!("cannot read snapshot: {e}")))?
+        {
+            let entry =
+                entry.map_err(|e| StateError::Snapshot(format!("cannot read snapshot: {e}")))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| StateError::Snapshot(format!("cannot inspect snapshot: {e}")))?;
+            let path = entry.path();
+            if file_type.is_symlink() {
+                return Err(StateError::Snapshot(
+                    "snapshot contains a symbolic link".into(),
+                ));
+            }
+            if file_type.is_dir() {
+                collect_files(&path, files)?;
+            } else if file_type.is_file() {
+                if path.file_name() != Some(std::ffi::OsStr::new(SNAPSHOT_MANIFEST)) {
+                    files.push(path);
+                }
+            } else {
+                return Err(StateError::Snapshot(
+                    "snapshot contains an unsupported filesystem entry".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    collect_files(snapshot_path, &mut files)?;
+    files.sort();
+
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    for path in files {
+        let relative = path
+            .strip_prefix(snapshot_path)
+            .map_err(|e| StateError::Snapshot(e.to_string()))?;
+        let relative = relative.to_string_lossy();
+        hasher.update(&(relative.len() as u64).to_le_bytes());
+        hasher.update(relative.as_bytes());
+        let mut file = File::open(path)
+            .map_err(|e| StateError::Snapshot(format!("cannot read snapshot data: {e}")))?;
+        loop {
+            let count = file
+                .read(&mut buffer)
+                .map_err(|e| StateError::Snapshot(format!("cannot read snapshot data: {e}")))?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 fn account_key(address: &str) -> Vec<u8> {
     [PREFIX_ACCOUNT, address.as_bytes()].concat()
 }
@@ -461,6 +1109,13 @@ mod tests {
         StateManager::new()
     }
 
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs()
+    }
+
     #[test]
     fn balance_roundtrip() {
         let mut m = fresh();
@@ -481,16 +1136,48 @@ mod tests {
     fn missing_account_has_zero_balance() {
         let mut m = fresh();
         assert_eq!(m.get_balance("new_user"), 0);
-        assert!(!m.apply_transfer("new_user", "receiver", 1));
+        assert!(!m.apply_transfer("new_user", "receiver", 1, 0, now()));
     }
 
     #[test]
     fn apply_transfer_ok() {
         let mut m = fresh();
         m.mint("alice", 500).expect("mint");
-        assert!(m.apply_transfer("alice", "bob", 200));
+        assert!(m.apply_transfer("alice", "bob", 200, 0, now()));
         assert_eq!(m.get_balance("alice"), 300);
         assert_eq!(m.get_balance("bob"), 200);
+        assert_eq!(m.get_nonce("alice"), 1);
+    }
+
+    #[test]
+    fn apply_transfer_rejects_replayed_or_out_of_order_nonce() {
+        let mut m = fresh();
+        m.mint("alice", 500).expect("mint");
+
+        assert!(!m.apply_transfer("alice", "bob", 100, 1, now()));
+        assert_eq!(m.get_balance("alice"), 500);
+        assert_eq!(m.get_nonce("alice"), 0);
+
+        assert!(m.apply_transfer("alice", "bob", 100, 0, now()));
+        assert!(!m.apply_transfer("alice", "bob", 100, 0, now()));
+        assert_eq!(m.get_balance("alice"), 400);
+        assert_eq!(m.get_nonce("alice"), 1);
+    }
+
+    #[test]
+    fn apply_transfer_rejects_timestamps_outside_replay_window() {
+        let mut m = fresh();
+        m.mint("alice", 500).expect("mint");
+        let stale_timestamp = now().saturating_sub(TRANSACTION_REPLAY_WINDOW_SECS + 1);
+
+        assert!(!m.apply_transfer("alice", "bob", 100, 0, stale_timestamp));
+        assert_eq!(m.get_balance("alice"), 500);
+        assert_eq!(m.get_nonce("alice"), 0);
+
+        let future_timestamp = now() + TRANSACTION_REPLAY_WINDOW_SECS + 2;
+        assert!(!m.apply_transfer("alice", "bob", 100, 0, future_timestamp));
+        assert_eq!(m.get_balance("alice"), 500);
+        assert_eq!(m.get_nonce("alice"), 0);
     }
 
     #[test]
@@ -499,7 +1186,7 @@ mod tests {
         m.mint("alice", 100).expect("mint");
         // S-06: zero-amount transfers must be rejected
         assert!(
-            !m.apply_transfer("alice", "bob", 0),
+            !m.apply_transfer("alice", "bob", 0, 0, now()),
             "S-06: zero-amount transfer must be rejected"
         );
         assert_eq!(
@@ -513,7 +1200,7 @@ mod tests {
     fn apply_transfer_insufficient() {
         let mut m = fresh();
         m.mint("alice", 50).expect("mint");
-        assert!(!m.apply_transfer("alice", "bob", 200));
+        assert!(!m.apply_transfer("alice", "bob", 200, 0, now()));
         assert_eq!(m.get_balance("alice"), 50);
     }
 
@@ -521,7 +1208,7 @@ mod tests {
     fn apply_transfer_checked_sub_cannot_underflow() {
         let mut m = fresh();
         // Alice has 0 — transfer must fail, not wrap around
-        let ok = m.apply_transfer("alice", "bob", 1);
+        let ok = m.apply_transfer("alice", "bob", 1, 0, now());
         assert!(!ok, "S-06: zero balance must not underflow");
         assert_eq!(m.get_balance("alice"), 0);
     }
@@ -558,6 +1245,160 @@ mod tests {
     }
 
     #[test]
+    fn canonical_blocks_and_tip_survive_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "bleep-state-chain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let genesis_hash = "genesis-hash";
+        let chain_id = "test-chain";
+        let block = "block-one";
+        let block_hash = "block-one-hash";
+
+        let mut state = StateManager::open(&path).expect("open state");
+        state.set_balance("alice", 123);
+        state
+            .persist_canonical_block(&block, 1, block_hash, genesis_hash, chain_id, genesis_hash)
+            .expect("persist block");
+        drop(state);
+
+        let reopened = StateManager::open(&path).expect("reopen state");
+        assert_eq!(reopened.block_height(), 1);
+        assert_eq!(reopened.get_balance("alice"), 123);
+        let blocks: Vec<String> = reopened
+            .load_canonical_blocks(chain_id, &genesis_hash, |block| format!("{block}-hash"))
+            .expect("load canonical history");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0], block);
+        drop(reopened);
+    }
+
+    #[test]
+    fn inbound_canonical_transfer_is_atomic_and_survives_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "bleep-state-inbound-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let genesis_hash = "genesis-hash";
+        let chain_id = "test-chain";
+        let block_hash = "block-one-hash";
+        let mut state = StateManager::open(&path).expect("open state");
+        state.set_balance("alice", 50);
+
+        let rejected_transfer = CanonicalTransfer {
+            sender: "alice".into(),
+            receiver: "bob".into(),
+            amount: 12,
+            nonce: 1,
+        };
+        assert!(state
+            .apply_canonical_block(
+                &"block-one",
+                1,
+                block_hash,
+                genesis_hash,
+                chain_id,
+                genesis_hash,
+                "",
+                &[rejected_transfer],
+            )
+            .is_err());
+        assert_eq!(state.block_height(), 0);
+        assert_eq!(state.get_balance("alice"), 50);
+        assert_eq!(state.get_balance("bob"), 0);
+
+        let valid_transfer = CanonicalTransfer {
+            sender: "alice".into(),
+            receiver: "bob".into(),
+            amount: 12,
+            nonce: 0,
+        };
+        let mut expected_state = SparseMerkleTrie::new();
+        expected_state.insert("alice", 38, 1);
+        expected_state.insert("bob", 12, 0);
+        let expected_post_state_root = hex::encode(expected_state.root());
+        assert!(state
+            .apply_canonical_block(
+                &"block-one",
+                1,
+                block_hash,
+                genesis_hash,
+                chain_id,
+                genesis_hash,
+                "incorrect-root",
+                std::slice::from_ref(&valid_transfer),
+            )
+            .is_err());
+        assert_eq!(state.block_height(), 0);
+        assert_eq!(state.get_balance("alice"), 50);
+        assert_eq!(state.get_balance("bob"), 0);
+
+        state
+            .apply_canonical_block(
+                &"block-one",
+                1,
+                block_hash,
+                genesis_hash,
+                chain_id,
+                genesis_hash,
+                &expected_post_state_root,
+                &[valid_transfer],
+            )
+            .expect("apply inbound block");
+        drop(state);
+
+        let mut reopened = StateManager::open(&path).expect("reopen state");
+        assert_eq!(reopened.block_height(), 1);
+        assert_eq!(reopened.get_balance("alice"), 38);
+        assert_eq!(reopened.get_balance("bob"), 12);
+        assert_eq!(reopened.get_nonce("alice"), 1);
+        assert_eq!(
+            hex::encode(reopened.state_root()),
+            expected_post_state_root,
+            "reconstructed trie root must equal the committed post-state root"
+        );
+        drop(reopened);
+
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn total_supply_includes_persisted_accounts_after_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "bleep-state-supply-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+
+        let mut first = StateManager::open(&path).expect("state open");
+        first.mint("alice", 1_000).expect("mint");
+        first.commit_block().expect("persist mint");
+        drop(first);
+
+        let reopened = StateManager::open(&path).expect("reopen");
+        assert_eq!(reopened.total_supply(), 1_000);
+        drop(reopened);
+
+        let mut mutated = StateManager::open(&path).expect("reopen writable");
+        mutated.mint("bob", 250).expect("mint second account");
+        mutated.commit_block().expect("persist second mint");
+        assert_eq!(mutated.total_supply(), 1_250);
+
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
     fn state_root_changes_on_mutation() {
         let mut m = fresh();
         let r0 = m.state_root();
@@ -579,17 +1420,105 @@ mod tests {
     }
 
     #[test]
-    fn advance_block_persists_height() {
+    fn legacy_advance_block_does_not_advance_canonical_height() {
         let mut m = fresh();
         assert_eq!(m.block_height(), 0);
+        #[allow(deprecated)]
         m.advance_block();
-        assert_eq!(m.block_height(), 1);
+        assert_eq!(m.block_height(), 0);
     }
 
     #[test]
-    fn snapshot_ok() {
-        let mut m = fresh();
-        m.mint("carol", 9999).expect("mint");
-        assert!(m.create_snapshot().is_ok());
+    fn snapshot_restores_state_and_validates_chain_and_height() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "bleep-state-snapshot-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        let db_path = test_dir.join("db");
+        let mut state = StateManager::open(&db_path).expect("open state");
+        state.set_balance("carol", 9999);
+        state
+            .persist_canonical_block(
+                &"block-one",
+                1,
+                "block-one-hash",
+                "genesis-hash",
+                "snapshot-test-chain",
+                "genesis-hash",
+            )
+            .expect("persist block");
+        let expected_root = state.state_root();
+        let snapshot_path = state.create_snapshot().expect("create snapshot");
+        drop(state);
+
+        assert!(StateManager::restore_snapshot_for_chain(
+            snapshot_path.to_str().expect("snapshot path"),
+            "another-chain"
+        )
+        .is_err());
+        let restored = StateManager::restore_snapshot_for_chain(
+            snapshot_path.to_str().expect("snapshot path"),
+            "snapshot-test-chain",
+        )
+        .expect("restore snapshot");
+        assert_eq!(restored.block_height(), 1);
+        assert_eq!(restored.get_balance("carol"), 9999);
+        assert_eq!(restored.trie.clone().root(), expected_root);
+        drop(restored);
+
+        let manifest_path = snapshot_path.join(SNAPSHOT_MANIFEST);
+        let mut manifest: SnapshotManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
+                .expect("parse manifest");
+        manifest.block_height = 2;
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec(&manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+        assert!(StateManager::restore_snapshot_for_chain(
+            snapshot_path.to_str().expect("snapshot path"),
+            "snapshot-test-chain"
+        )
+        .is_err());
+        fs::remove_dir_all(test_dir).expect("remove test directory");
+    }
+
+    #[test]
+    fn snapshot_rejects_missing_and_corrupt_files() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "bleep-state-snapshot-corrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        let db_path = test_dir.join("db");
+        let mut state = StateManager::open(&db_path).expect("open state");
+        let snapshot_path = state.create_snapshot().expect("create snapshot");
+        drop(state);
+
+        assert!(StateManager::restore_snapshot_for_chain(
+            test_dir.join("missing").to_str().expect("missing path"),
+            bleep_crypto::DEFAULT_CHAIN_ID
+        )
+        .is_err());
+        fs::OpenOptions::new()
+            .append(true)
+            .open(snapshot_path.join(SNAPSHOT_TRIE))
+            .expect("open trie")
+            .write_all(b"corruption")
+            .expect("corrupt trie");
+        assert!(StateManager::restore_snapshot_for_chain(
+            snapshot_path.to_str().expect("snapshot path"),
+            bleep_crypto::DEFAULT_CHAIN_ID
+        )
+        .is_err());
+        fs::remove_dir_all(test_dir).expect("remove test directory");
     }
 }

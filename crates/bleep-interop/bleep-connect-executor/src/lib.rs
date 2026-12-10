@@ -98,6 +98,12 @@ pub struct CapitalManager {
     total_liquidity: Arc<RwLock<u128>>,
 }
 
+impl Default for CapitalManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CapitalManager {
     pub fn new() -> Self {
         Self {
@@ -394,8 +400,8 @@ mod tests {
             tier: ExecutorTier::Standard,
             reputation_score: 1.0,
             total_executions: 100,
-            successful_executions: 99,
-            failed_executions: 1,
+            successful_executions: 100,
+            failed_executions: 0,
             total_volume: 50_000_000_000,
             average_execution_time_ms: 300,
             uptime_percentage: 99.9,

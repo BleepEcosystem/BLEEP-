@@ -2,7 +2,7 @@
 
 **Post-Quantum BFT Consensus Engine — BLEEP Quantum Trust Network**
 
-`bleep-consensus` implements BLEEP's multi-mode proof-of-stake Byzantine fault-tolerant consensus. It produces SPHINCS+-signed blocks with embedded Winterfell STARK validity proofs, manages epoch transitions, enforces deterministic slashing, and coordinates across 10 shards — all under a strict safety-over-liveliness design principle.
+`bleep-consensus` implements BLEEP's multi-mode proof-of-stake Byzantine fault-tolerant consensus. It produces SPHINCS+-signed blocks with embedded Winterfell STARK proofs of bounded metadata constraints (not execution validity), manages epoch transitions, enforces deterministic slashing, and coordinates across 10 shards.
 
 ---
 
@@ -72,13 +72,18 @@ Every block produced by `BlockProducer` follows this sequence:
 7c.  sign_block_with_pk()                     →  SPHINCS+ sig commits to sig_commitment_root
 8.   generate_extended_proof()                →  EXTSTARK1 | 232-byte pub_inputs | StarkProof
                                                  68-column trace, FRI backend, ~850–950 ms
-9.   verify_zkp()                             →  local check before chain commit
-10.  to_gossip() → P2P broadcast              →  ~320 KB (tx.signature bytes stripped)
-10b. broadcast_block_announcement()           →  SAL sig_hashes to bleep-p2p peers
-11.  drain committed txs from pool
+9.   verify_zkp()                             → local check before PBFT
+10.  PBFT proposal → signed prepare quorum    → authenticated prevote
+11.  signed commit quorum                    → authenticated precommit/finality
+12.  Blockchain::add_block() + persist state → only after PBFT finality
+13.  P2P block gossip                        → only the finalized block
+13b. broadcast_block_announcement()           → SAL sig_hashes to bleep-p2p peers
+14.  drain committed txs from pool
 ```
 
 The signing step (7c) follows `sig_commitment_root` being stamped on the block (7b), ensuring the SPHINCS+ signature cryptographically commits to the SAL root. Both the extended STARK proof and the SPHINCS+ block signature are required for a block to be accepted. Gossip-stripped blocks (empty `tx.signature`) are valid — receivers verify authenticity via the STARK-committed `sig_commitment_root`.
+
+The live producer does not append or publish a candidate until its active validator committee has supplied authenticated PBFT prepare and commit quorums. Inbound peers validate each vote against the candidate hash, phase, height, and registered SPHINCS+ key; blocks without locally verified commit quorum are rejected. If the quorum cannot be reached, production waits rather than committing an uncertified block.
 
 **Bandwidth:** `to_gossip()` zeroes all SPHINCS+ signatures before P2P broadcast. For a 512-tx block, gossip payload drops from ~24.3 MB to ~320 KB (~98.7% reduction).
 
@@ -99,7 +104,7 @@ Each epoch (1,000 blocks on mainnet / 100 blocks on testnet):
 
 ## Finality
 
-`FinalityManager` finalises blocks when precommits representing **>6,667 bps (66.67%) of total staked supply** are received. Finalisation is irreversible. Long-range reorgs are rejected regardless of claimed proof-of-work — verified in the adversarial test suite at depths of 10 and 50 blocks.
+`FinalityManager` accepts a certificate only when registered active validators provide **strictly more than two-thirds** of committee voting power. The committee hash commits to validator IDs, registered SPHINCS+ keys, and effective on-chain stake; signer entries contain no caller-supplied key or voting power. Each signature covers a domain-separated encoding of the complete semantic block header, finality epoch and timestamp, and committee hash. Signatures are stored individually because SPHINCS+ does not provide BLS-style aggregation. Finalisation is irreversible. Long-range reorgs are rejected regardless of claimed proof-of-work — verified in the adversarial test suite at depths of 10 and 50 blocks.
 
 ---
 
@@ -109,9 +114,9 @@ Each epoch (1,000 blocks on mainnet / 100 blocks on testnet):
 |---|---|---|
 | Double-sign | **33% of stake burned**; validator tombstoned | `double_signing_penalty: 0.33` |
 | Equivocation | **25% of stake burned** | `equivocation_penalty: 0.25` |
-| Downtime | **0.1% per consecutive missed block** | `downtime_penalty_per_block` |
+| Downtime | **Disabled for externally submitted evidence** | `downtime_penalty_per_block` |
 
-Evidence is submitted via `POST /rpc/validator/evidence` and processed by `SlashingEngine`. All slashing actions are written to the tamper-evident audit log with the evidence hash.
+Evidence is submitted via `POST /rpc/validator/evidence` and processed by `SlashingEngine`. Double-signing proofs must contain two SPHINCS+ signatures over distinct block hashes; equivocation proofs must contain two signatures over distinct 32-byte block hashes in canonical vote messages. Both are verified against the validator's registered signing key before slashing. Caller-supplied downtime counters are rejected until an independently verifiable evidence format is available. All accepted slashing actions are written to the tamper-evident audit log.
 
 ---
 
@@ -128,7 +133,7 @@ The following scenarios are covered in the 72-hour adversarial test suite:
 | `LongRangeReorg(50)` | Rejected at `FinalityManager` |
 | `DoubleSign(validator-0)` | 33% slashed; evidence committed; tombstoned |
 | `STARKProofTamper` | Tampered proof rejected at `BlockValidityVerifier` |
-| `LoadStress(10,000 TPS, 60s)` | Max throughput; STARK proofs generated within slot budget |
+| `LoadStress(10,000 TPS, 60s)` | Arithmetic block-capacity model check; not an executed load test or measured TPS |
 | SAL integration (Sprint 10) | `sig_commitment_root` verified in `validate_block()`; gossip-stripped blocks accepted via extended STARK proof |
 | SAL integration | `sig_commitment_root` verified in `validate_block()`; gossip-stripped blocks accepted |
 

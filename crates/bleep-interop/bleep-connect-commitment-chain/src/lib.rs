@@ -2,8 +2,9 @@
 //!
 //! A minimal BFT blockchain that anchors cross-chain state commitments.
 //! Validators produce blocks containing StateCommitments from all protocol layers.
-//! Consensus requires 2/3+ of validators to sign each block (BFT, tolerates 1/3 Byzantine).
+//! Consensus requires at least two-thirds of validator stake to sign each block (BFT).
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rocksdb::{ColumnFamilyDescriptor, Options, DB};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
-use tracing::info;
+use tracing::{info, warn};
 
 use bleep_connect_crypto::{sha256, ClassicalKeyPair};
 use bleep_connect_types::{
@@ -35,17 +36,50 @@ pub struct ChainStorage {
 
 impl ChainStorage {
     pub fn open(path: &Path) -> BleepConnectResult<Self> {
+        std::fs::create_dir_all(path).map_err(|e| {
+            BleepConnectError::DatabaseError(format!(
+                "failed to create db directory {}: {e}",
+                path.display()
+            ))
+        })?;
+
         let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
-        let cfs = vec![
-            ColumnFamilyDescriptor::new(CF_BLOCKS, Options::default()),
-            ColumnFamilyDescriptor::new(CF_COMMITMENTS, Options::default()),
-            ColumnFamilyDescriptor::new(CF_VALIDATORS, Options::default()),
-            ColumnFamilyDescriptor::new(CF_META, Options::default()),
-        ];
-        let db = DB::open_cf_descriptors(&opts, path, cfs)
-            .map_err(|e| BleepConnectError::DatabaseError(e.to_string()))?;
+
+        let open_db = |opts: &Options| {
+            DB::open_cf_descriptors(
+                opts,
+                path,
+                vec![
+                    ColumnFamilyDescriptor::new(CF_BLOCKS, Options::default()),
+                    ColumnFamilyDescriptor::new(CF_COMMITMENTS, Options::default()),
+                    ColumnFamilyDescriptor::new(CF_VALIDATORS, Options::default()),
+                    ColumnFamilyDescriptor::new(CF_META, Options::default()),
+                ],
+            )
+        };
+
+        let db = match open_db(&opts) {
+            Ok(db) => db,
+            Err(e) => {
+                let err = e.to_string();
+                if err.contains("LOCK") || err.contains("Resource temporarily unavailable") {
+                    let lock_path = path.join("LOCK");
+                    if lock_path.exists() {
+                        warn!(
+                            "Removing stale RocksDB lock file at {} before reopening",
+                            lock_path.display()
+                        );
+                        let _ = std::fs::remove_file(&lock_path);
+                    }
+                    open_db(&opts).map_err(|e| BleepConnectError::DatabaseError(e.to_string()))?
+                } else {
+                    return Err(BleepConnectError::DatabaseError(err));
+                }
+            }
+        };
+
         Ok(Self { db: Arc::new(db) })
     }
 
@@ -82,8 +116,12 @@ impl ChainStorage {
             .map_err(|e| BleepConnectError::DatabaseError(e.to_string()))?
         {
             Some(bytes) => {
-                let block = bincode::serde::decode_from_slice::<CommitmentBlock, _>(&bytes, bincode::config::standard()).map(|(v, _)| v)
-                    .map_err(|e| BleepConnectError::SerializationError(e.to_string()))?;
+                let block = bincode::serde::decode_from_slice::<CommitmentBlock, _>(
+                    &bytes,
+                    bincode::config::standard(),
+                )
+                .map(|(v, _)| v)
+                .map_err(|e| BleepConnectError::SerializationError(e.to_string()))?;
                 Ok(Some(block))
             }
             None => Ok(None),
@@ -132,11 +170,14 @@ impl ChainStorage {
             .get_cf(&cf, id)
             .map_err(|e| BleepConnectError::DatabaseError(e.to_string()))?
         {
-            Some(bytes) => {
-                Ok(Some(bincode::serde::decode_from_slice::<StateCommitment, _>(&bytes, bincode::config::standard()).map(|(v, _)| v).map_err(|e| {
-                    BleepConnectError::SerializationError(e.to_string())
-                })?))
-            }
+            Some(bytes) => Ok(Some(
+                bincode::serde::decode_from_slice::<StateCommitment, _>(
+                    &bytes,
+                    bincode::config::standard(),
+                )
+                .map(|(v, _)| v)
+                .map_err(|e| BleepConnectError::SerializationError(e.to_string()))?,
+            )),
             None => Ok(None),
         }
     }
@@ -149,13 +190,13 @@ impl ChainStorage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Validator {
     pub id: [u8; 32],
-    pub public_key: [u8; 32],
+    pub public_key: Vec<u8>,
     pub stake: u128,
     pub registered_at: u64,
 }
 
 impl Validator {
-    pub fn new(public_key: [u8; 32], stake: u128) -> Self {
+    pub fn new(public_key: Vec<u8>, stake: u128) -> Self {
         Self {
             id: sha256(&public_key),
             public_key,
@@ -217,45 +258,54 @@ impl BlockProducer {
 
 pub struct ConsensusEngine {
     validators: Arc<RwLock<Vec<Validator>>>,
-    byzantine_threshold: f64,
 }
 
 impl ConsensusEngine {
     pub fn new(validators: Vec<Validator>) -> Self {
         Self {
             validators: Arc::new(RwLock::new(validators)),
-            byzantine_threshold: 0.33,
         }
     }
 
     /// Check if a block has sufficient valid signatures to be finalized.
     pub async fn has_consensus(&self, block: &CommitmentBlock) -> bool {
         let validators = self.validators.read().await;
-        let total = validators.len();
-        if total == 0 {
+        let Some(total_stake) = validators
+            .iter()
+            .try_fold(0u128, |total, validator| total.checked_add(validator.stake))
+        else {
+            return false;
+        };
+        if total_stake == 0 {
             return false;
         }
-        let required = (total as f64 * (1.0 - self.byzantine_threshold)).ceil() as usize;
+        let required_stake = total_stake / 3 * 2 + (total_stake % 3) * 2 / 3;
         let block_hash = block.calculate_hash();
+        let mut seen = HashSet::new();
+        let mut valid_stake = 0u128;
 
-        let valid_count = block
-            .validator_signatures
-            .iter()
-            .filter(|vsig| {
-                // Find matching validator
-                validators.iter().any(|v| {
-                    v.id == vsig.validator_id
-                        && ClassicalKeyPair::verify(&v.public_key, &block_hash, &vsig.signature)
-                            .unwrap_or(false)
-                })
-            })
-            .count();
+        for vsig in &block.validator_signatures {
+            if !seen.insert(vsig.validator_id) {
+                continue;
+            }
+
+            if let Some(validator) = validators.iter().find(|v| v.id == vsig.validator_id) {
+                if ClassicalKeyPair::verify(&validator.public_key, &block_hash, &vsig.signature)
+                    .unwrap_or(false)
+                {
+                    let Some(stake) = valid_stake.checked_add(validator.stake) else {
+                        return false;
+                    };
+                    valid_stake = stake;
+                }
+            }
+        }
 
         info!(
-            "Block {} consensus: {}/{} valid signatures (need {})",
-            block.block_number, valid_count, total, required
+            "Block {} consensus: {}/{} valid stake (need {})",
+            block.block_number, valid_stake, total_stake, required_stake
         );
-        valid_count >= required
+        valid_stake >= required_stake
     }
 
     pub async fn add_validator(&self, v: Validator) {
@@ -423,6 +473,42 @@ mod tests {
         assert_eq!(block.commitments.len(), 2);
     }
 
+    #[tokio::test]
+    async fn test_consensus_deduplicates_signatures_and_weights_stake() {
+        let keypairs: Vec<_> = (0..3).map(|_| ClassicalKeyPair::generate()).collect();
+        let validators: Vec<_> = keypairs
+            .iter()
+            .zip([60u128, 25, 15])
+            .map(|(keypair, stake)| Validator::new(keypair.public_key_bytes(), stake))
+            .collect();
+        let engine = ConsensusEngine::new(validators.clone());
+        let mut block = CommitmentBlock {
+            block_number: 1,
+            timestamp: now(),
+            previous_hash: [0; 32],
+            commitments: vec![],
+            validator_signatures: vec![],
+        };
+        let block_hash = block.calculate_hash();
+
+        let first_signature = ValidatorSignature {
+            validator_id: validators[0].id,
+            signature: keypairs[0].sign(&block_hash),
+            signed_at: now(),
+        };
+        block.validator_signatures.push(first_signature.clone());
+        block.validator_signatures.push(first_signature);
+
+        assert!(!engine.has_consensus(&block).await);
+
+        block.validator_signatures.push(ValidatorSignature {
+            validator_id: validators[1].id,
+            signature: keypairs[1].sign(&block_hash),
+            signed_at: now(),
+        });
+        assert!(engine.has_consensus(&block).await);
+    }
+
     #[test]
     fn test_storage_roundtrip() {
         let dir = tempdir().unwrap();
@@ -431,5 +517,25 @@ mod tests {
         storage.store_commitment(&c).unwrap();
         let loaded = storage.get_commitment(&c.commitment_id).unwrap().unwrap();
         assert_eq!(loaded.commitment_id, c.commitment_id);
+    }
+
+    #[test]
+    fn test_storage_reopens_after_stale_lock() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("commitment_chain");
+        std::fs::create_dir_all(&path).unwrap();
+
+        let storage = ChainStorage::open(&path).unwrap();
+        let lock_path = path.join("LOCK");
+        assert!(
+            lock_path.exists(),
+            "expected RocksDB lock file to be created"
+        );
+        drop(storage);
+
+        std::fs::write(&lock_path, b"stale-lock").unwrap();
+
+        let reopened = ChainStorage::open(&path).unwrap();
+        assert!(reopened.db.cf_handle(CF_BLOCKS).is_some());
     }
 }

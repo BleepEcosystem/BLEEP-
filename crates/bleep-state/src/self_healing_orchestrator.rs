@@ -172,7 +172,7 @@ pub struct HealingStatistics {
 /// and ensures they are consensus-verified.
 pub struct SelfHealingOrchestrator {
     /// Snapshot engine
-    snapshot_engine: SnapshotEngine,
+    pub(crate) snapshot_engine: SnapshotEngine,
 
     /// Rollback engine
     rollback_engine: RollbackEngine,
@@ -458,9 +458,9 @@ impl SelfHealingOrchestrator {
     }
 }
 
-impl FaultType {
-    fn to_string(&self) -> String {
-        format!("{:?}", self)
+impl std::fmt::Display for FaultType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
     }
 }
 

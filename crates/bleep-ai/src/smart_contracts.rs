@@ -14,6 +14,12 @@ use tokio::sync::RwLock;
 // **Smart Contract Optimizer Module**
 pub struct SmartContractOptimizer;
 
+impl Default for SmartContractOptimizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SmartContractOptimizer {
     pub fn new() -> Self {
         Self
@@ -57,12 +63,18 @@ pub struct SmartContractAutomation {
     consensus: Arc<RwLock<BLEEPAdaptiveConsensus>>,
 }
 
+impl Default for SmartContractAutomation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SmartContractAutomation {
     pub fn new() -> Self {
         Self {
             governance: Arc::new(RwLock::new(SelfAmendingGovernance::new())),
             ai_decision: Arc::new(BLEEPAIDecisionModule::new()),
-            zkp_module: Arc::new(BLEEPZKPModule::new()),
+            zkp_module: Arc::new(BLEEPZKPModule::unconfigured()),
             interoperability: Arc::new(BLEEPInteroperabilityModule::new()),
             bleep_connect: Arc::new(BLEEPConnect::new()),
             consensus: Arc::new(RwLock::new(BLEEPAdaptiveConsensus::new())),
@@ -136,8 +148,14 @@ impl SmartContractAutomation {
         &self,
         contract_data: &[u8],
     ) -> Result<ApiResponse, String> {
-        let proof = self.zkp_module.generate_proof(contract_data)?;
-        let is_valid = self.zkp_module.verify_proof(&proof, contract_data)?;
+        let proof = self
+            .zkp_module
+            .generate_proof(contract_data)
+            .map_err(|error| error.to_string())?;
+        let is_valid = self
+            .zkp_module
+            .verify_proof(&proof, contract_data)
+            .map_err(|error| error.to_string())?;
 
         if is_valid {
             Ok(ApiResponse {
@@ -184,7 +202,7 @@ impl SmartContractAutomation {
         hasher.update(&input.contract_name);
         hasher.update(&input.creator);
         hasher.update(&input.network);
-        hasher.update(&input.proposal_id.to_le_bytes());
+        hasher.update(input.proposal_id.to_le_bytes());
         let hash = hasher.finalize();
         let transaction_hash = format!("0x{}", hex::encode(hash));
 

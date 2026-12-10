@@ -1,9 +1,6 @@
 // Quick syntax verification for Phase 3 modules
 // This file validates that the Phase 3 code is syntactically correct
 
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-
 // Simplified version of IncidentDetector to test syntax
 #[derive(Debug)]
 pub enum IncidentType {
@@ -12,7 +9,6 @@ pub enum IncidentType {
     ValidatorDowntime,
 }
 
-#[derive(Debug)]
 pub struct IncidentReport {
     pub incident_type: IncidentType,
     pub detected_epoch: u64,
@@ -34,6 +30,12 @@ pub struct RecoveryLog {
 // Test that modules load correctly
 pub struct IncidentDetector {
     incidents: Vec<IncidentReport>,
+}
+
+impl Default for IncidentDetector {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IncidentDetector {
@@ -59,6 +61,12 @@ pub struct RecoveryController {
     recovery_log: Vec<RecoveryLog>,
 }
 
+impl Default for RecoveryController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RecoveryController {
     pub fn new() -> Self {
         RecoveryController {
@@ -81,6 +89,12 @@ impl RecoveryController {
 pub struct SelfHealingOrchestrator {
     detector: IncidentDetector,
     recovery: RecoveryController,
+}
+
+impl Default for SelfHealingOrchestrator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SelfHealingOrchestrator {

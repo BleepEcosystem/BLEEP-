@@ -1,8 +1,9 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
-    use std::collections::HashMap;
     use crate::ai_adaptive_logic::{AIAdaptiveConsensus, Validator};
     use crate::ConsensusMode;
+    use std::collections::HashMap;
 
     /// **Helper function: Create mock validators**
     fn mock_validators() -> HashMap<String, Validator> {

@@ -17,10 +17,12 @@
 //!                    │  (EVM / WASM / ZK)         │
 //!                    │  StateManager (RocksDB)    │
 //!                    │  Sparse Merkle Trie root   │
-//!                    │  sign_block (correct 32b)  │
-//!                    │  Blockchain::add_block     │
-//!                    │  P2P gossip broadcast      │
+//!                    │  SPHINCS+ block signing   │
+//!                    │  PBFT prevote/precommit   │
+//!                    │  Blockchain commit        │
 //!                    └───────────────────────────┘
+//!                            │ PBFT quorum
+//!                    P2P block gossip
 //!                            │ FinalizedBlock
 //!                    Scheduler (20 tasks)
 //!                    RPC server (warp :8545)
@@ -31,9 +33,9 @@
 //! **Recent additions:**
 //!   - BleepEconomicsRuntime: live epoch-end emission, fee burns, oracle price
 //!   - 3 new `/rpc/economics/*` endpoints (supply, fee, epoch)
-//!   - 2 new `/rpc/oracle/*` endpoints (price query, price submit)
+//!   - 3 `/rpc/oracle/*` endpoints (price query, operator register, signed submit)
 //!   - 2 new `/rpc/connect/*` endpoints (intents/pending, submit intent)
-//!   - OracleBridgeEngine: 5 oracle operators, 3-of-5 BLEEP/USD quorum
+//!   - OracleBridgeEngine: signed oracle updates; operators register explicitly
 //!   - Standalone `bleep-executor` binary for Layer 4 intent market
 
 use parking_lot::Mutex;
@@ -41,22 +43,8 @@ use std::error::Error;
 use std::sync::{Arc, RwLock};
 use tracing::{error, info, warn};
 
-#[cfg(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    not(target_os = "windows")
-))]
-#[no_mangle]
-#[inline(never)]
-pub extern "C" fn __rust_probestack() {
-    unsafe {
-        let mut probe_byte = 0u8;
-        let probe_ptr = (&mut probe_byte as *mut u8).offset(-4096);
-        core::ptr::write_volatile(probe_ptr, 0);
-    }
-}
-
 // ── Crypto ────────────────────────────────────────────────────────────────────
-use bleep_crypto::pq_crypto::KyberKem;
+use bleep_crypto::pq_crypto::{KyberKem, KyberPublicKey};
 use bleep_crypto::quantum_secure::QuantumSecure;
 use bleep_crypto::tx_signer::generate_tx_keypair;
 
@@ -73,7 +61,7 @@ use bleep_state::state_manager::StateManager;
 // ── Consensus ─────────────────────────────────────────────────────────────────
 use bleep_consensus::slashing_engine::SlashingEngine;
 use bleep_consensus::validator_identity::{ValidatorIdentity, ValidatorRegistry};
-use bleep_consensus::{run_consensus_engine, BlockProducer};
+use bleep_consensus::BlockProducer;
 use bleep_sig_availability::{
     AvailabilityConfig, MempoolSigCache, SigAvailabilityGossipHandler, SigAvailabilityLayer,
     ValidatorRegistry as SalValidatorRegistry,
@@ -97,7 +85,10 @@ use bleep_pat::launch_asset_token_logic;
 use bleep_wallet_core::init_wallet_services;
 
 // ── Economics ─────────────────────────────────────────────────────────────────
-use bleep_economics::oracle_bridge::{OracleSource, PriceUpdate};
+use bleep_economics::distribution::{
+    INITIAL_CIRCULATING_SUPPLY, LAUNCH_COMMUNITY_UNLOCK, LAUNCH_ECOSYSTEM_UNLOCK,
+    LAUNCH_FOUNDATION_UNLOCK, LAUNCH_VALIDATOR_UNLOCK,
+};
 use bleep_economics::{BleepEconomicsRuntime, EpochInput};
 
 // ── Interop ───────────────────────────────────────────────────────────────────
@@ -115,10 +106,6 @@ use bleep_telemetry::{
 // ── RPC ───────────────────────────────────────────────────────────────────────
 use base64::{engine::general_purpose, Engine as _};
 use bleep_rpc::{rpc_routes_with_state, RpcState};
-use hex;
-use warp;
-
-const DEFAULT_BLEEP_JWT_SECRET_B64: &str = "UtQcXNbNejElXUMcGocAuRh+YLiIgR9onZ1+PUJtJiU="; // Local dev fallback; set BLEEP_JWT_SECRET in production.
 
 struct ValidatorRegistryAdapter {
     inner: Arc<Mutex<ValidatorRegistry>>,
@@ -130,22 +117,113 @@ impl SalValidatorRegistry for ValidatorRegistryAdapter {
     }
 }
 
+fn verify_pos_vrf_block(
+    block: &Block,
+    parent: &Block,
+    active_validators: &[ValidatorIdentity],
+) -> Result<(), String> {
+    if block.index != parent.index.saturating_add(1)
+        || block.previous_hash != parent.compute_hash()
+    {
+        return Err("Block does not extend the supplied parent".into());
+    }
+
+    let proposer_signing_key = block
+        .validator_signature
+        .get(..bleep_core::block::SPHINCS_PK_LEN)
+        .ok_or_else(|| "Block is missing its proposer signing key".to_string())?;
+    let proposer_signing_key_id = hex::encode(proposer_signing_key);
+    let proposer = active_validators
+        .iter()
+        .find(|validator| {
+            validator.can_participate()
+                && validator
+                    .signing_key_id
+                    .eq_ignore_ascii_case(&proposer_signing_key_id)
+        })
+        .ok_or_else(|| "Block signer is not an active validator".to_string())?;
+
+    let parent_vrf_public_key = if parent.protocol_version >= 5 {
+        let parent_signing_key = parent
+            .validator_signature
+            .get(..bleep_core::block::SPHINCS_PK_LEN)
+            .ok_or_else(|| "Parent block is missing its proposer signing key".to_string())?;
+        let parent_signing_key_id = hex::encode(parent_signing_key);
+        Some(
+            active_validators
+                .iter()
+                .find(|validator| {
+                    validator
+                        .signing_key_id
+                        .eq_ignore_ascii_case(&parent_signing_key_id)
+                })
+                .map(|validator| validator.vrf_public_key.as_slice())
+                .ok_or_else(|| "Parent proposer VRF key is not registered".to_string())?,
+        )
+    } else {
+        None
+    };
+    let previous_randomness =
+        bleep_consensus::pos_engine::PoSConsensusEngine::randomness_from_parent_block(
+            parent,
+            parent_vrf_public_key,
+        )?;
+
+    let stakes = active_validators
+        .iter()
+        .filter(|validator| validator.can_participate())
+        .map(|validator| {
+            Ok(bleep_consensus::pos_engine::ValidatorStake {
+                id: validator.id.clone(),
+                stake: u64::try_from(validator.effective_stake())
+                    .map_err(|_| format!("Validator {} stake exceeds u64", validator.id))?,
+                active: true,
+                slashing_count: 0,
+                vrf_public_key: validator.vrf_public_key.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let selected = bleep_consensus::pos_engine::PoSConsensusEngine::select_proposer(
+        block.index,
+        &stakes,
+        &previous_randomness,
+    )
+    .map_err(|error| error.to_string())?;
+    if selected != proposer.id {
+        return Err(format!(
+            "Block proposer {} is not the selected proposer {}",
+            proposer.id, selected
+        ));
+    }
+    bleep_consensus::pos_engine::PoSConsensusEngine::verify_block_vrf(
+        block,
+        &proposer.vrf_public_key,
+    )?;
+    Ok(())
+}
+
 struct TxPoolSigCache {
     tx_pool: Arc<TransactionPool>,
 }
 
+impl TxPoolSigCache {
+    fn transactions(&self) -> Vec<bleep_core::transaction::ZKTransaction> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(self.tx_pool.get_transactions())
+        })
+    }
+}
+
 impl MempoolSigCache for TxPoolSigCache {
     fn get_sig(&self, sig_hash: &[u8; 32]) -> Option<Vec<u8>> {
-        let txs = tokio::runtime::Handle::current().block_on(self.tx_pool.get_transactions());
-        txs.into_iter().find_map(|tx| {
+        self.transactions().into_iter().find_map(|tx| {
             let candidate = bleep_sig_availability::hash_sig(&tx.signature);
             (candidate == *sig_hash).then_some(tx.signature)
         })
     }
 
     fn get_signer_pk(&self, sig_hash: &[u8; 32]) -> Option<Vec<u8>> {
-        let txs = tokio::runtime::Handle::current().block_on(self.tx_pool.get_transactions());
-        txs.into_iter().find_map(|tx| {
+        self.transactions().into_iter().find_map(|tx| {
             let candidate = bleep_sig_availability::hash_sig(&tx.signature);
             if candidate == *sig_hash {
                 Some(tx.signature[..64].to_vec())
@@ -156,14 +234,38 @@ impl MempoolSigCache for TxPoolSigCache {
     }
 }
 
+#[cfg(test)]
+mod tx_pool_sig_cache_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_can_be_called_from_runtime_worker() {
+        let cache = Arc::new(TxPoolSigCache {
+            tx_pool: TransactionPool::new(1),
+        });
+        let result = tokio::spawn(async move { cache.get_sig(&[0; 32]) })
+            .await
+            .unwrap();
+
+        assert!(result.is_none());
+    }
+}
+
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
+    // Bridge the `log` facade used by BLEEP diagnostics to the environment logger
+    // before installing the tracing subscriber. This ensures block validation and
+    // chain-state failures are not silently dropped when no logger backend exists.
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format_timestamp(None)
+        .try_init();
+
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .init();
+        .try_init();
 
     info!("╔══════════════════════════════════════════════════════════════╗");
     info!("║  BLEEP Blockchain Node — Protocol Version 5 · Sprint 9       ║");
@@ -176,20 +278,172 @@ async fn main() {
     }
 }
 
+struct NetworkConfig {
+    chain_id: String,
+    blocks_per_epoch: u64,
+}
+
+fn embedded_network_config(network_mode: Option<&str>) -> Result<&'static str, std::io::Error> {
+    let default_mode = if cfg!(feature = "mainnet") {
+        "mainnet"
+    } else {
+        "pretestnet"
+    };
+    match network_mode
+        .unwrap_or(default_mode)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mainnet" => Ok(include_str!("../../config/mainnet_config.json")),
+        "testnet" | "pretestnet" | "devnet" | "dev" | "development" | "test" => {
+            Ok(include_str!("../../config/testnet_config.json"))
+        }
+        mode => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unsupported BLEEP_NETWORK_MODE: {mode}"),
+        )),
+    }
+}
+
+fn parse_network_config(
+    raw: &str,
+    chain_id_override: Option<&str>,
+) -> Result<NetworkConfig, Box<dyn Error>> {
+    let config: serde_json::Value = serde_json::from_str(raw)?;
+    let configured_chain_id = config
+        .get("chain_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|chain_id| !chain_id.trim().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "network config must define a non-empty chain_id",
+            )
+        })?;
+    let chain_id = chain_id_override.unwrap_or(configured_chain_id).trim();
+    if chain_id.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "BLEEP_CHAIN_ID must not be empty",
+        )
+        .into());
+    }
+    Ok(NetworkConfig {
+        chain_id: chain_id.to_string(),
+        blocks_per_epoch: config
+            .pointer("/consensus/blocks_per_epoch")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|blocks_per_epoch| *blocks_per_epoch > 0)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "network config must define a positive consensus.blocks_per_epoch",
+                )
+            })?,
+    })
+}
+
+fn load_network_config() -> Result<NetworkConfig, Box<dyn Error>> {
+    let raw = if let Ok(path) = std::env::var("BLEEP_GENESIS_CONFIG") {
+        std::fs::read_to_string(path)?
+    } else {
+        embedded_network_config(std::env::var("BLEEP_NETWORK_MODE").ok().as_deref())?.to_string()
+    };
+    let chain_id_override = std::env::var("BLEEP_CHAIN_ID").ok();
+    parse_network_config(&raw, chain_id_override.as_deref())
+}
+
+#[cfg(test)]
+mod epoch_config_tests {
+    use super::*;
+
+    #[test]
+    fn network_mode_loads_the_matching_chain_configuration() {
+        let mainnet =
+            parse_network_config(embedded_network_config(Some("mainnet")).unwrap(), None).unwrap();
+        let testnet =
+            parse_network_config(embedded_network_config(Some("testnet")).unwrap(), None).unwrap();
+        assert_eq!(mainnet.chain_id, "BLEEP-Mainnet");
+        assert_eq!(mainnet.blocks_per_epoch, 1000);
+        assert_eq!(testnet.chain_id, "BLEEP-PreTestnet-001");
+        assert_eq!(testnet.blocks_per_epoch, 100);
+    }
+
+    #[test]
+    fn rejects_invalid_network_config_and_empty_chain_override() {
+        assert!(parse_network_config(r#"{"chain_id":"x","consensus":{}}"#, None).is_err());
+        assert!(parse_network_config(
+            r#"{"chain_id":"x","consensus":{"blocks_per_epoch":1}}"#,
+            Some(" ")
+        )
+        .is_err());
+        assert!(embedded_network_config(Some("unknown")).is_err());
+    }
+}
+
 async fn run() -> Result<(), Box<dyn Error>> {
+    let network_config = load_network_config()?;
+    std::env::set_var("BLEEP_CHAIN_ID", &network_config.chain_id);
+    let blocks_per_epoch = network_config.blocks_per_epoch;
+    info!(
+        "🌐 Loaded network config: chain_id={}, blocks_per_epoch={}",
+        network_config.chain_id, blocks_per_epoch
+    );
+    let jwt_secret_b64 = std::env::var("BLEEP_JWT_SECRET").map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "BLEEP_JWT_SECRET is required and must contain base64-encoded random key material",
+        )
+    })?;
+    let jwt_secret = general_purpose::STANDARD
+        .decode(&jwt_secret_b64)
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("BLEEP_JWT_SECRET is not valid base64: {e}"),
+            )
+        })?;
+    if jwt_secret.len() < 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "BLEEP_JWT_SECRET must decode to at least 32 bytes",
+        )
+        .into());
+    }
+
     // ── Step 1: Post-quantum keypair generation ───────────────────────────────
     info!("🔐 [1/16] Generating post-quantum keypairs…");
     let _qs = QuantumSecure::keygen();
 
     // Generate real SPHINCS+-SHAKE-256f-simple keypair for block signing.
     // generate_tx_keypair() returns (pk_bytes: 64B, sk_bytes: 128B).
-    let (sphincs_pk, sphincs_sk) = generate_tx_keypair();
+    let key_dir =
+        std::env::var("BLEEP_STATE_DIR").unwrap_or_else(|_| "/tmp/bleep-state".to_string());
+    let key_paths = (
+        format!("{}/sphincs.public", key_dir),
+        format!("{}/sphincs.secret", key_dir),
+        format!("{}/kyber.public", key_dir),
+    );
+    let (sphincs_pk, sphincs_sk, kyber_pk) = if std::path::Path::new(&key_paths.0).exists()
+        && std::path::Path::new(&key_paths.1).exists()
+        && std::path::Path::new(&key_paths.2).exists()
+    {
+        let public = hex::decode(std::fs::read_to_string(&key_paths.0)?.trim())?;
+        let secret = hex::decode(std::fs::read_to_string(&key_paths.1)?.trim())?;
+        let kyber = KyberPublicKey::from_bytes(hex::decode(
+            std::fs::read_to_string(&key_paths.2)?.trim(),
+        )?)?;
+        (public, secret, kyber)
+    } else {
+        let (public, secret) = generate_tx_keypair();
+        let (kyber, _) =
+            KyberKem::keygen().map_err(|e| format!("Kyber-1024 keygen failed: {:?}", e))?;
+        (public, secret, kyber)
+    };
 
     // Generate real Kyber-1024 keypair for validator KEM binding.
     // KyberKem::keygen() returns (KyberPublicKey: 1568B, KyberSecretKey: 3168B).
-    let (kyber_pk, _kyber_sk) =
-        KyberKem::keygen().map_err(|e| format!("Kyber-1024 keygen failed: {:?}", e))?;
-
     info!(
         "  ✅ SPHINCS+-SHAKE-256f-simple keypair generated (PK={} bytes, SK={} bytes).",
         sphincs_pk.len(),
@@ -204,6 +458,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // ── Step 2: State + genesis ───────────────────────────────────────────────
     info!("⛓  [2/16] Initialising genesis block and persistent state…");
 
+    let chain_id = network_config.chain_id;
     let state_dir =
         std::env::var("BLEEP_STATE_DIR").unwrap_or_else(|_| "/tmp/bleep-state".to_string());
 
@@ -213,48 +468,82 @@ async fn run() -> Result<(), Box<dyn Error>> {
             s
         }
         Err(e) => {
-            warn!("  ⚠️  StateManager open failed ({}), using temp dir", e);
-            StateManager::new()
+            return Err(format!(
+                "Persistent StateManager at {} could not be opened: {}",
+                state_dir, e
+            )
+            .into());
         }
     };
 
-    // Mint genesis allocations only at height 0 (first start).
-    // mint() now returns Result — cap violations are logged and abort startup.
+    // Mint the canonical launch unlocks only into a fresh genesis state.
+    // Existing height-0 state with a different supply must be migrated or reset,
+    // never silently topped up with a second allocation.
     if state.block_height() == 0 {
-        state
-            .mint("bleep:genesis:foundation", 500_000_000_000_000u128)
-            .unwrap_or_else(|e| {
-                error!("Genesis mint foundation failed: {}", e);
-                std::process::exit(1);
-            });
-        state
-            .mint("bleep:genesis:rewards", 100_000_000_000_000u128)
-            .unwrap_or_else(|e| {
-                error!("Genesis mint rewards failed: {}", e);
-                std::process::exit(1);
-            });
-        state
-            .mint("bleep:genesis:validators", 50_000_000_000_000u128)
-            .unwrap_or_else(|e| {
-                error!("Genesis mint validators failed: {}", e);
-                std::process::exit(1);
-            });
-        info!("  ✅ Genesis allocations minted (650T µBLEEP).");
+        let existing_supply = state.total_supply();
+        if existing_supply == 0 {
+            for (address, amount) in [
+                ("bleep:genesis:foundation", LAUNCH_FOUNDATION_UNLOCK),
+                ("bleep:genesis:rewards", LAUNCH_VALIDATOR_UNLOCK),
+                ("bleep:genesis:community", LAUNCH_COMMUNITY_UNLOCK),
+                ("bleep:genesis:ecosystem", LAUNCH_ECOSYSTEM_UNLOCK),
+            ] {
+                state.mint(address, amount).unwrap_or_else(|e| {
+                    error!("Genesis mint for {address} failed: {e}");
+                    std::process::exit(1);
+                });
+            }
+        } else if existing_supply != INITIAL_CIRCULATING_SUPPLY {
+            error!(
+                "Height-0 state has {} microBLP; expected 0 (fresh genesis) or {} (already allocated). Reset or explicitly migrate this state before starting the updated testnet.",
+                existing_supply, INITIAL_CIRCULATING_SUPPLY
+            );
+            std::process::exit(1);
+        }
+        if state.total_supply() != INITIAL_CIRCULATING_SUPPLY {
+            error!(
+                "Genesis supply invariant failed: expected {} microBLP, got {}.",
+                INITIAL_CIRCULATING_SUPPLY,
+                state.total_supply()
+            );
+            std::process::exit(1);
+        }
+        info!(
+            "  ✅ Genesis allocations verified ({} BLP circulating; 200,000,000 BLP hard cap).",
+            INITIAL_CIRCULATING_SUPPLY / 100_000_000
+        );
     }
 
     // Rebuild the Sparse Merkle Trie from the persisted DB state
-    if let Err(e) = state.rebuild_trie_from_db() {
-        warn!("  ⚠️  Trie rebuild: {}", e);
+    state
+        .rebuild_trie_from_db()
+        .map_err(|e| format!("Persisted state trie rebuild failed: {e}"))?;
+
+    let genesis = Block::genesis_for_chain(chain_id.clone());
+    let genesis_hash = genesis.compute_hash();
+    let canonical_blocks = state
+        .load_canonical_blocks(&chain_id, &genesis_hash, |block: &Block| {
+            block.compute_hash()
+        })
+        .map_err(|e| format!("Canonical chain recovery failed: {e}"))?;
+    if canonical_blocks
+        .last()
+        .map(|block| block.index)
+        .unwrap_or(0)
+        != state.block_height()
+    {
+        return Err(format!(
+            "Persisted account height {} does not match recovered canonical chain",
+            state.block_height()
+        )
+        .into());
     }
 
     let state = Arc::new(Mutex::new(state));
 
     // Transaction pools
-    let tx_pool = TransactionPool::new(10_000);
-    let mempool = Mempool::new();
-
-    // Genesis block (unsigned — trust anchor)
-    let genesis = Block::new(0, vec![], "0".to_string());
+    let tx_pool = TransactionPool::new_with_chain_id(10_000, chain_id.clone());
+    let mempool = Mempool::new(chain_id.clone(), Mempool::embedded_sender_public_key);
 
     let blockchain = {
         let mut core_state = CoreBlockchainState::default();
@@ -269,7 +558,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 ),
             }
         }
-        Blockchain::new(genesis, core_state, tx_pool.clone())
+        let mut blockchain = Blockchain::new(genesis, core_state, tx_pool.clone());
+        blockchain
+            .restore_blocks(canonical_blocks)
+            .map_err(|e| format!("Canonical block validation failed: {e}"))?;
+        blockchain
     };
     let blockchain = Arc::new(RwLock::new(blockchain));
 
@@ -298,38 +591,56 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     // ── Step 6b: ValidatorRegistry + SlashingEngine ───────────────────────────
     info!("🗳  [7/16] Initialising ValidatorRegistry and SlashingEngine…");
-    let validator_registry = Arc::new(Mutex::new(ValidatorRegistry::new()));
-    let slashing_engine = Arc::new(Mutex::new(SlashingEngine::new()));
+    const VALIDATOR_REGISTRY_KEY: &str = "consensus/validator_registry/v1";
+    let validator_registry = {
+        let mut state_guard = state.lock();
+        match state_guard
+            .get_application_data(VALIDATOR_REGISTRY_KEY)
+            .map_err(|error| format!("Validator registry load failed: {error}"))?
+        {
+            Some(bytes) => ValidatorRegistry::from_persistent_bytes(&bytes)
+                .map_err(|error| format!("Persisted validator registry is invalid: {error}"))?,
+            None if state_guard.block_height() == 0 => {
+                let validator_id = hex::encode(&sphincs_pk[..8]);
+                let identity = ValidatorIdentity::new_with_vrf_public_key(
+                    validator_id.clone(),
+                    kyber_pk.as_bytes().to_vec(),
+                    hex::encode(&sphincs_pk),
+                    bleep_consensus::pos_engine::PoSConsensusEngine::derive_vrf_public_key(
+                        &sphincs_sk,
+                    )?,
+                    1_000_000u128,
+                    0,
+                )
+                .map_err(|error| format!("Genesis validator initialization failed: {error}"))?;
 
-    // Register the local node as the genesis validator with the real Kyber-1024 public key.
-    {
-        let mut reg = validator_registry.lock();
-        // Use the first 8 bytes of the SPHINCS+ PK as the validator ID
-        let validator_id = hex::encode(&sphincs_pk[..8]);
-        // Real Kyber-1024 PK bytes (1568 bytes) — wired from Step 1 keygen
-        let real_kyber_pk = kyber_pk.as_bytes().to_vec();
-        // S-06: pass the real SPHINCS+ public key bytes so SlashingEngine can
-        // cryptographically verify evidence before slashing this validator.
-        let signing_key_id = hex::encode(&sphincs_pk);
-        let genesis_validator = ValidatorIdentity::new(
-            validator_id.clone(),
-            real_kyber_pk,
-            signing_key_id,
-            1_000_000u128, // initial stake (matches BlockProducer config)
-            0,             // genesis epoch
-        );
-        match genesis_validator {
-            Ok(mut v) => {
-                let _ = v.activate();
-                let _ = reg.register_validator(v);
+                let mut registry = ValidatorRegistry::new();
+                registry
+                    .register_validator(identity)
+                    .and_then(|_| registry.activate_validator(&validator_id))
+                    .map_err(|error| format!("Genesis validator activation failed: {error}"))?;
+                let snapshot = registry
+                    .to_persistent_bytes()
+                    .map_err(|error| format!("Genesis validator registry encoding failed: {error}"))?;
+                state_guard
+                    .put_application_data(VALIDATOR_REGISTRY_KEY, &snapshot)
+                    .map_err(|error| format!("Genesis validator registry persistence failed: {error}"))?;
                 info!(
-                    "  ✅ Genesis validator registered: id={} (Kyber-1024 + SPHINCS+ PKs wired)",
-                    validator_id
+                    "  ✅ Genesis validator registered and persisted: id={validator_id}"
                 );
+                registry
             }
-            Err(e) => warn!("  ⚠️  Genesis validator registration skipped: {}", e),
+            None => {
+                return Err(format!(
+                    "Validator registry is missing at chain height {}; refusing to bootstrap a new genesis validator. Restore the registry snapshot before joining this chain.",
+                    state_guard.block_height()
+                )
+                .into());
+            }
         }
-    }
+    };
+    let validator_registry = Arc::new(Mutex::new(validator_registry));
+    let slashing_engine = Arc::new(Mutex::new(SlashingEngine::new()));
 
     // ── Step 6c: STARK initialization ─────────────────────────────────────────
     info!("🔐 [8/16] Initializing STARK prover/verifier (no trusted setup required)…");
@@ -346,42 +657,23 @@ async fn run() -> Result<(), Box<dyn Error>> {
     info!("💰 [9/16] Initialising BleepEconomicsRuntime (tokenomics + fee market + oracle)…");
     let economics_runtime = {
         let mut rt = BleepEconomicsRuntime::genesis();
+        let current_supply = state.lock().total_supply();
+        rt.initialize_genesis_supply(current_supply)
+            .map_err(|e| format!("Economics supply initialization failed: {e}"))?;
+        info!(
+            "  ✅ Economics supply initialized from persisted account balances ({} microBLP).",
+            current_supply
+        );
 
-        // Register genesis validator with economics engine
-        let genesis_val_id = hex::encode(&sphincs_pk[..8]);
-        let _ = rt.register_validator(genesis_val_id.as_bytes().to_vec(), 1_000_000u128);
-
-        // Register 5 oracle operators for 3-of-5 BLEEP/USD quorum
-        for i in 0u8..5 {
-            let op_id = vec![0xAA, i, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-            if let Err(e) = rt.register_oracle_operator(op_id, 10_000_000u128) {
-                warn!("  ⚠️  Oracle operator {} registration: {}", i, e);
-            }
+        for validator in validator_registry.lock().get_all_validators() {
+            rt.register_validator(validator.id.as_bytes().to_vec(), validator.effective_stake())
+                .map_err(|error| format!("Economics validator initialization failed: {error}"))?;
         }
 
-        // Seed initial BLEEP/USD price from devnet genesis price ($0.10)
-        // Uses empty signature (genesis bootstrap — no signing keys available yet).
-        // After mainnet launch, all oracle updates must carry a valid SPHINCS+ signature.
-        let ts_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        for i in 0u8..3 {
-            let update = PriceUpdate {
-                source: OracleSource::Custom(vec![0xAA, i, 0, 0, 0, 0, 0, 0]),
-                asset: "BLEEP/USD".to_string(),
-                price: 10_000_000u128, // $0.10 with 8 decimals
-                timestamp: ts_now,
-                confidence_bps: 100,
-                operator_id: vec![0xAA, i, 0, 0, 0, 0, 0, 0],
-                // Empty signature = genesis bootstrap (accepted); all-zero placeholder REMOVED.
-                signature: vec![],
-            };
-            let _ = rt.submit_price_update(update);
-        }
-
-        info!("  ✅ EconomicsRuntime: genesis supply=0, base_fee={} µBLEEP, 5 oracle operators, 3 initial price seeds",
-              rt.current_base_fee());
+        info!(
+            "  ✅ EconomicsRuntime: genesis supply=0, base_fee={} µBLEEP; oracle operators must be registered with a valid public key",
+            rt.current_base_fee()
+        );
         rt
     };
     let economics_runtime = Arc::new(Mutex::new(economics_runtime));
@@ -404,7 +696,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             enable_layer3: true,
             enable_layer2: true,
             enable_layer1: true,
-            data_directory: PathBuf::from("/tmp/bleep-connect"),
+            data_directory: PathBuf::from(&state_dir).join("bleep-connect"),
             commitment_chain_block_interval_secs: 6,
             layer2_threshold: 100_000_000_000_000,
         };
@@ -432,8 +724,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     info!("  🪙 Initialising PAT Registry…");
     let pat_registry = {
         use bleep_pat::PATRegistry;
-        let reg = Arc::new(Mutex::new(PATRegistry::new()));
-        reg
+        Arc::new(Mutex::new(PATRegistry::new()))
     };
     info!("  ✅ PAT Registry ready (create tokens via /rpc/pat/create).");
 
@@ -447,15 +738,48 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     // ── Step 9: P2P ───────────────────────────────────────────────────────────
     info!("🌐 [12/16] Starting P2P node…");
-    let (p2p_node, p2p_handle) = P2PNode::start(P2PNodeConfig::default()).await?;
+    let p2p_config = P2PNodeConfig::from_env().map_err(|e| format!("P2P config: {e}"))?;
+    info!(
+        "  P2P listen={} seeds={}",
+        p2p_config.listen_addr,
+        p2p_config.bootstrap_peers.len()
+    );
+    let (p2p_node, p2p_handle) = P2PNode::start(p2p_config).await?;
     info!(
         "  ✅ P2P node {} | peers: {}",
         p2p_node.node_id,
         p2p_node.peer_count()
     );
 
+    let local_validator_id = hex::encode(&sphincs_pk[..8]);
+    let pbft_validator_keys = validator_registry
+        .lock()
+        .get_active_validators()
+        .into_iter()
+        .filter(|validator| validator.can_participate())
+        .map(|validator| {
+            hex::decode(&validator.signing_key_id)
+                .map(|public_key| (validator.id.clone(), public_key))
+                .map_err(|e| format!("Invalid active validator signing key {}: {e}", validator.id))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let live_pbft_finality = Arc::new(bleep_consensus::LivePbftFinality::new(
+        local_validator_id.clone(),
+        pbft_validator_keys,
+        sphincs_sk.clone(),
+        sphincs_pk.clone(),
+        Some(Arc::clone(&p2p_node)),
+    )?);
+    info!(
+        "  ✅ PBFT vote transport active for {} validator(s)",
+        live_pbft_finality.validator_count()
+    );
+
     let (sal_handler, sal_rx) = SigAvailabilityGossipHandler::new();
-    let sal_bridge = Arc::new(SigAvailabilityBridge::new(sal_handler.clone(), Some(Arc::clone(&p2p_node))));
+    let sal_bridge = Arc::new(SigAvailabilityBridge::new(
+        sal_handler.clone(),
+        Some(Arc::clone(&p2p_node)),
+    ));
     let sal_layer = Arc::new(SigAvailabilityLayer::new(
         sphincs_sk.clone(),
         sphincs_pk.clone(),
@@ -466,7 +790,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         0,
         AvailabilityConfig::default(),
     ));
-    let sal_mempool_cache = Arc::new(TxPoolSigCache { tx_pool: Arc::clone(&tx_pool) });
+    let sal_mempool_cache = Arc::new(TxPoolSigCache {
+        tx_pool: Arc::clone(&tx_pool),
+    });
     sal_layer.start(sal_rx, sal_mempool_cache);
     info!("  ✅ Signature Availability Layer connected to P2P and consensus");
 
@@ -482,22 +808,26 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // ── Step 11: Scheduler + BlockProducer ───────────────────────────────────
     info!("⚖  [14/16] Wiring BlockProducer and task Scheduler…");
 
-    // Build BlockProducer — proper (sk, pk) keypair, VM execution per-tx
-    // GossipBridge subscribes to block_tx and handles P2P broadcast externally
-    let (block_producer, block_rx) = BlockProducer::new_with_sig_availability(
+    // Build BlockProducer — proper (sk, pk) keypair, VM execution per-tx.
+    // It gossips complete serialized blocks directly through the P2P node.
+    let (mut block_producer, block_rx) = BlockProducer::new_with_sig_availability(
         hex::encode(&sphincs_pk[..8]), // validator_id (first 8 bytes of SPHINCS+ PK)
         1_000_000u64,                  // stake weight
         Arc::clone(&tx_pool),
         Arc::clone(&blockchain),
         Arc::clone(&state),
-        sphincs_sk.clone(),          // full SPHINCS+ SK bytes (64 bytes)
+        sphincs_sk.clone(),          // full SPHINCS+ SK bytes (128 bytes)
         sphincs_pk.clone(),          // full SPHINCS+ PK bytes (64 bytes, FIPS 205 SL5)
         Some(Arc::clone(&p2p_node)), // direct gossip broadcast
         Some(sal_bridge.clone()),
     );
+    block_producer.set_chain_id(chain_id.clone());
+    block_producer.set_validator_registry(Arc::clone(&validator_registry));
+    block_producer.set_pbft_finality(Arc::clone(&live_pbft_finality));
+    let canonical_commit_lock = Arc::new(tokio::sync::Mutex::new(()));
+    block_producer.set_canonical_commit_lock(Arc::clone(&canonical_commit_lock));
+    let block_producer = Arc::new(block_producer);
 
-    // Subscribe a second receiver for GossipBridge BEFORE the producer starts
-    let block_rx_gossip = block_producer.subscribe();
     let mut block_rx_sched = block_rx;
 
     // Build scheduler
@@ -506,34 +836,23 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let (interval_handle, block_sched_handle) = scheduler.start();
 
     // Build live AuthService for the RPC auth subsystem.
-    let jwt_secret = match std::env::var("BLEEP_JWT_SECRET") {
-        Ok(jwt_secret_b64) => match general_purpose::STANDARD.decode(&jwt_secret_b64) {
-            Ok(secret) if secret.len() >= 32 => secret,
-            Ok(_) => {
-                warn!(
-                    "BLEEP_JWT_SECRET decoded to fewer than 32 bytes; falling back to default dev secret."
-                );
-                general_purpose::STANDARD
-                    .decode(DEFAULT_BLEEP_JWT_SECRET_B64)
-                    .expect("default JWT secret is valid base64")
-            }
-            Err(e) => {
-                warn!(
-                    "BLEEP_JWT_SECRET is not valid base64: {}; falling back to default dev secret.",
-                    e
-                );
-                general_purpose::STANDARD
-                    .decode(DEFAULT_BLEEP_JWT_SECRET_B64)
-                    .expect("default JWT secret is valid base64")
-            }
-        },
-        Err(_) => {
-            warn!("BLEEP_JWT_SECRET not set. Using default dev secret for this runtime.");
-            general_purpose::STANDARD
-                .decode(DEFAULT_BLEEP_JWT_SECRET_B64)
-                .expect("default JWT secret is valid base64")
-        }
-    };
+    let jwt_secret_b64 = std::env::var("BLEEP_JWT_SECRET").unwrap_or_else(|_| {
+        error!("BLEEP_JWT_SECRET must be explicitly configured; refusing to start.");
+        std::process::exit(1);
+    });
+    let jwt_secret = general_purpose::STANDARD
+        .decode(&jwt_secret_b64)
+        .unwrap_or_else(|e| {
+            error!(
+                "BLEEP_JWT_SECRET is not valid base64: {}; refusing to start.",
+                e
+            );
+            std::process::exit(1);
+        });
+    if jwt_secret.len() < 32 {
+        error!("BLEEP_JWT_SECRET must decode to at least 32 bytes; refusing to start.");
+        std::process::exit(1);
+    }
     let auth_service = Arc::new(AuthService::new(jwt_secret).unwrap_or_else(|e| {
         error!("Failed to initialize AuthService: {}", e);
         std::process::exit(1);
@@ -550,7 +869,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_connect_orchestrator(Arc::clone(&connect_orchestrator))
         .with_pat_registry(Arc::clone(&pat_registry))
         .with_transaction_pool(Arc::clone(&tx_pool))
+        .with_p2p_node(Arc::clone(&p2p_node))
         .with_blockchain(Arc::clone(&blockchain))
+        .with_blocks_per_epoch(blocks_per_epoch)
         .with_auth_service(Arc::clone(&auth_service));
 
     // Relay FinalizedBlock events into Scheduler + metrics + economics
@@ -558,6 +879,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let blocks_relay = blocks_produced.clone();
     let txs_relay = txs_processed.clone();
     let gas_relay = gas_used_gauge.clone();
+    let rpc_blocks_relay = Arc::clone(&rpc_state.blocks_produced);
+    let rpc_txs_relay = Arc::clone(&rpc_state.txs_processed);
     let economics_relay = Arc::clone(&economics_runtime);
     let rpc_height_relay = Arc::clone(&rpc_state.chain_height);
 
@@ -571,8 +894,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
             match block_rx_sched.recv().await {
                 Ok(fb) => {
                     blocks_relay.increment();
+                    rpc_blocks_relay.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     for _ in 0..fb.tx_count {
                         txs_relay.increment();
+                        rpc_txs_relay.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     gas_relay.set(fb.gas_used as i64);
                     rpc_height_relay.store(fb.height, std::sync::atomic::Ordering::Relaxed);
@@ -636,14 +961,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
     });
 
+    let producer_for_task = Arc::clone(&block_producer);
     let producer_handle = tokio::spawn(async move {
-        block_producer.run().await;
-    });
-
-    // GossipBridge: fan out FinalizedBlock events to connected P2P peers
-    let gossip_bridge = bleep_consensus::GossipBridge::new(Arc::clone(&p2p_node));
-    let gossip_handle = tokio::spawn(async move {
-        gossip_bridge.run(block_rx_gossip).await;
+        BlockProducer::run_arc(producer_for_task).await;
     });
 
     // ── Inbound block handler ────────────────────────────────────────────────
@@ -651,16 +971,249 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // valid blocks into the local chain (sync-mode / light node path).
     let inbound_blockchain = Arc::clone(&blockchain);
     let inbound_p2p_node = Arc::clone(&p2p_node);
+    let inbound_tx_pool = Arc::clone(&tx_pool);
     let inbound_state = Arc::clone(&state);
-    let inbound_pk = sphincs_pk.clone(); // SPHINCS+ PK used as fallback block verifier key
+    let inbound_validators = Arc::clone(&validator_registry);
+    let inbound_chain_id = chain_id.clone();
+    let inbound_genesis_hash = genesis_hash.clone();
+    let inbound_commit_lock = Arc::clone(&canonical_commit_lock);
+    let inbound_pbft_finality = Arc::clone(&live_pbft_finality);
 
     let inbound_handle = tokio::spawn(async move {
         info!("[InboundBlockHandler] Listening for P2P block gossip…");
         loop {
-            match inbound_p2p_node.recv().await {
-                Some((_peer_id, msg)) => {
+            match inbound_p2p_node.recv_with_payload().await {
+                Some((peer_id, mut msg, plaintext)) => {
+                    msg.payload = plaintext;
+                    if msg.message_type == MessageType::Transaction {
+                        let transaction: bleep_core::transaction::ZKTransaction =
+                            match serde_json::from_slice(&msg.payload) {
+                                Ok(transaction) => transaction,
+                                Err(error) => {
+                                    warn!(
+                                        "[InboundBlockHandler] Bad transaction gossip payload: {}",
+                                        error
+                                    );
+                                    continue;
+                                }
+                            };
+                        if transaction.chain_id != inbound_chain_id {
+                            warn!(
+                                "[InboundBlockHandler] Rejecting transaction for chain {}",
+                                transaction.chain_id
+                            );
+                            continue;
+                        }
+                        if inbound_tx_pool.add_transaction(transaction).await {
+                            inbound_p2p_node.gossip.enqueue(msg, Some(peer_id));
+                        }
+                        continue;
+                    }
+
                     if msg.message_type == MessageType::SigAvailability {
                         sal_bridge.handle_inbound_message(msg);
+                        continue;
+                    }
+
+                    if matches!(
+                        &msg.message_type,
+                        MessageType::Custom(name) if name == bleep_consensus::PBFT_MESSAGE_TYPE
+                    ) {
+                        let committee_keys = inbound_validators
+                            .lock()
+                            .get_active_validators()
+                            .into_iter()
+                            .filter(|validator| validator.can_participate())
+                            .map(|validator| {
+                                hex::decode(&validator.signing_key_id)
+                                    .map(|key| (validator.id.clone(), key))
+                            })
+                            .collect::<Result<Vec<_>, _>>();
+                        let committee_keys = match committee_keys {
+                            Ok(keys) => keys,
+                            Err(e) => {
+                                warn!("[InboundBlockHandler] Invalid PBFT committee key: {}", e);
+                                continue;
+                            }
+                        };
+                        let epoch_validator_keys = committee_keys
+                            .iter()
+                            .map(|(_, public_key)| public_key.clone())
+                            .collect::<Vec<_>>();
+                        if !inbound_pbft_finality.matches_committee(&committee_keys) {
+                            if let Err(e) =
+                                inbound_pbft_finality.sync_committee(committee_keys.clone())
+                            {
+                                warn!("[InboundBlockHandler] PBFT committee sync failed: {}", e);
+                                continue;
+                            }
+                        }
+                        if !inbound_pbft_finality.matches_committee(&committee_keys) {
+                            warn!(
+                                "[InboundBlockHandler] Ignoring PBFT message for a stale committee"
+                            );
+                            continue;
+                        }
+
+                        let message: bleep_consensus::PbftMessage =
+                            match serde_json::from_slice(&msg.payload) {
+                                Ok(message) => message,
+                                Err(e) => {
+                                    warn!("[InboundBlockHandler] Bad PBFT payload: {}", e);
+                                    continue;
+                                }
+                            };
+
+                        if let bleep_consensus::PbftMessage::Proposal { block } = &message {
+                            let Some(signer_pk) = block
+                                .validator_signature
+                                .get(..bleep_core::block::SPHINCS_PK_LEN)
+                            else {
+                                warn!(
+                                    "[InboundBlockHandler] PBFT proposal {} has no proposer key",
+                                    block.index
+                                );
+                                continue;
+                            };
+                            let signer_key_id = hex::encode(signer_pk);
+                            let (proposer_id, validator_stakes, active_validators) = {
+                                let registry = inbound_validators.lock();
+                                let active: Vec<_> = registry
+                                    .get_active_validators()
+                                    .into_iter()
+                                    .filter(|validator| validator.can_participate())
+                                    .collect();
+                                let proposer_id = active
+                                    .iter()
+                                    .find(|validator| {
+                                        validator
+                                            .signing_key_id
+                                            .eq_ignore_ascii_case(&signer_key_id)
+                                    })
+                                    .map(|validator| validator.id.clone());
+                                let stakes = active
+                                    .iter()
+                                    .map(|validator| bleep_consensus::pos_engine::ValidatorStake {
+                                        id: validator.id.clone(),
+                                        stake: u64::try_from(validator.effective_stake())
+                                            .unwrap_or(u64::MAX),
+                                        active: true,
+                                        slashing_count: validator
+                                            .double_sign_count
+                                            .saturating_add(validator.equivocation_count)
+                                            .saturating_add(validator.downtime_count),
+                                        vrf_public_key: validator.vrf_public_key.clone(),
+                                    })
+                                    .collect::<Vec<_>>();
+                                (proposer_id, stakes, active)
+                            };
+                            let Some(proposer_id) = proposer_id else {
+                                warn!(
+                                    "[InboundBlockHandler] PBFT proposal {} signer is not active",
+                                    block.index
+                                );
+                                continue;
+                            };
+                            let Some(parent) =
+                                inbound_blockchain.read().unwrap().latest_block()
+                            else {
+                                continue;
+                            };
+                            let parent_vrf_public_key = parent
+                                .validator_signature
+                                .get(..bleep_core::block::SPHINCS_PK_LEN)
+                                .and_then(|public_key| {
+                                    let signing_key_id = hex::encode(public_key);
+                                    active_validators
+                                        .iter()
+                                        .find(|validator| {
+                                            validator
+                                                .signing_key_id
+                                                .eq_ignore_ascii_case(&signing_key_id)
+                                        })
+                                        .map(|validator| validator.vrf_public_key.as_slice())
+                                });
+                            let previous_randomness =
+                                match bleep_consensus::pos_engine::PoSConsensusEngine::randomness_from_parent_block(
+                                    &parent,
+                                    parent_vrf_public_key,
+                                ) {
+                                    Ok(randomness) => randomness,
+                                    Err(error) => {
+                                        warn!(
+                                            "[InboundBlockHandler] Cannot validate parent VRF for block {}: {}",
+                                            block.index, error
+                                        );
+                                        continue;
+                                    }
+                                };
+                            let selected =
+                                bleep_consensus::pos_engine::PoSConsensusEngine::select_proposer(
+                                    block.index,
+                                    &validator_stakes,
+                                    &previous_randomness,
+                                );
+                            if !selected.is_ok_and(|selected| selected == proposer_id) {
+                                warn!(
+                                    "[InboundBlockHandler] PBFT proposal {} is not from the selected proposer",
+                                    block.index
+                                );
+                                continue;
+                            }
+                            let proposer_vrf_public_key = active_validators
+                                .iter()
+                                .find(|validator| validator.id == proposer_id)
+                                .map(|validator| validator.vrf_public_key.as_slice());
+                            if !proposer_vrf_public_key.is_some_and(|public_key| {
+                                bleep_consensus::pos_engine::PoSConsensusEngine::verify_block_vrf(
+                                    block,
+                                    public_key,
+                                )
+                                .is_ok()
+                            }) {
+                                warn!(
+                                    "[InboundBlockHandler] PBFT proposal {} has an invalid proposer VRF proof",
+                                    block.index
+                                );
+                                continue;
+                            }
+                            let proposal_valid = {
+                                let chain = inbound_blockchain.read().unwrap();
+                                let Some(tip) = chain.latest_block() else {
+                                    continue;
+                                };
+                                if verify_pos_vrf_block(block, &tip, &active_validators).is_err()
+                                    || block.index != tip.index.saturating_add(1)
+                                    || !BlockValidator::validate_full_block_with_validator_set(
+                                        &tip,
+                                        block,
+                                        &epoch_validator_keys,
+                                    )
+                                {
+                                    false
+                                } else {
+                                    let mut staged_state = chain.state.read().unwrap().clone();
+                                    staged_state.apply_block(block).is_ok()
+                                }
+                            };
+                            if !proposal_valid
+                                || block.chain_id != inbound_chain_id
+                                || block
+                                    .transactions
+                                    .iter()
+                                    .any(|tx| tx.chain_id != inbound_chain_id)
+                            {
+                                warn!(
+                                    "[InboundBlockHandler] PBFT proposal {} failed block validation",
+                                    block.index
+                                );
+                                continue;
+                            }
+                        }
+
+                        if let Err(e) = inbound_pbft_finality.receive_message(message) {
+                            warn!("[InboundBlockHandler] PBFT message rejected: {}", e);
+                        }
                         continue;
                     }
 
@@ -678,8 +1231,70 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         }
                     };
 
-                    // Block-level validation: Fiat-Shamir ZKP + validator sig
-                    let valid = BlockValidator::validate_block(&block, &inbound_pk);
+                    if !inbound_pbft_finality.is_finalized(block.index, &block.compute_hash()) {
+                        warn!(
+                            "[InboundBlockHandler] Rejecting block {} without a verified PBFT commit quorum",
+                            block.index
+                        );
+                        continue;
+                    }
+
+                    let (epoch_validator_keys, active_validators) = {
+                        let registry = inbound_validators.lock();
+                        let active_validators: Vec<_> = registry
+                            .get_active_validators()
+                            .into_iter()
+                            .filter(|validator| validator.can_participate())
+                            .collect();
+                        let keys = active_validators
+                            .iter()
+                            .map(|validator| {
+                                hex::decode(&validator.signing_key_id).map_err(|e| {
+                                    format!(
+                                        "Invalid signing key for active validator {}: {}",
+                                        validator.id, e
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>();
+                        (keys, active_validators)
+                    };
+                    let epoch_validator_keys = match epoch_validator_keys {
+                        Ok(keys) => keys,
+                        Err(e) => {
+                            warn!(
+                                "[InboundBlockHandler] Could not load epoch validator keys: {}",
+                                e
+                            );
+                            continue;
+                        }
+                    };
+
+                    let parent = {
+                        let chain = inbound_blockchain.read().unwrap();
+                        chain.latest_block()
+                    };
+                    let Some(parent) = parent else {
+                        continue;
+                    };
+                    if let Err(error) =
+                        verify_pos_vrf_block(&block, &parent, &active_validators)
+                    {
+                        warn!(
+                            "[InboundBlockHandler] Block {} has invalid proposer VRF: {}",
+                            block.index, error
+                        );
+                        continue;
+                    }
+
+                    let valid = BlockValidator::validate_block_with_validator_set(
+                        &block,
+                        &epoch_validator_keys,
+                    ) && block.chain_id == inbound_chain_id
+                        && block
+                            .transactions
+                            .iter()
+                            .all(|tx| tx.chain_id == inbound_chain_id);
                     if !valid {
                         warn!(
                             "[InboundBlockHandler] Block {} failed block-level validation — discarding",
@@ -704,14 +1319,68 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     }
 
                     // Insert validated block
+                    let _canonical_guard = inbound_commit_lock.lock().await;
                     let accepted = {
                         let mut chain = inbound_blockchain.write().unwrap();
-                        chain.add_block(block.clone(), &inbound_pk)
+                        let Some(tip) = chain.latest_block() else {
+                            continue;
+                        };
+                        if block.index != tip.index.saturating_add(1)
+                            || verify_pos_vrf_block(&block, &tip, &active_validators).is_err()
+                            || !BlockValidator::validate_full_block_with_validator_set(
+                                &tip,
+                                &block,
+                                &epoch_validator_keys,
+                            )
+                        {
+                            false
+                        } else {
+                            let mut staged_core_state = chain.state.read().unwrap().clone();
+                            if staged_core_state.apply_block(&block).is_err() {
+                                warn!(
+                                    "[InboundBlockHandler] Block {} failed core-state preflight",
+                                    block.index
+                                );
+                                continue;
+                            }
+                            let mut state = inbound_state.lock();
+                            let transfers: Vec<bleep_state::state_manager::CanonicalTransfer> =
+                                block
+                                    .transactions
+                                    .iter()
+                                    .map(|tx| bleep_state::state_manager::CanonicalTransfer {
+                                        sender: tx.sender.clone(),
+                                        receiver: tx.receiver.clone(),
+                                        amount: tx.amount,
+                                        nonce: tx.nonce,
+                                    })
+                                    .collect();
+                            match state.apply_canonical_block(
+                                &block,
+                                block.index,
+                                &block.compute_hash(),
+                                &block.previous_hash,
+                                &inbound_chain_id,
+                                &inbound_genesis_hash,
+                                &block.shard_state_root,
+                                &transfers,
+                            ) {
+                                Ok(()) => chain.add_block_with_validator_set(
+                                    block.clone(),
+                                    &epoch_validator_keys,
+                                ),
+                                Err(e) => {
+                                    warn!(
+                                        "[InboundBlockHandler] Block {} state transition rejected: {}",
+                                        block.index, e
+                                    );
+                                    false
+                                }
+                            }
+                        }
                     };
 
                     if accepted {
-                        // Advance state height to match inbound block
-                        inbound_state.lock().advance_block();
                         info!(
                             "[InboundBlockHandler] ✅ Accepted inbound block {} txs={}",
                             block.index,
@@ -727,15 +1396,22 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    info!("  ✅ BlockProducer online (3s slots, PoS, VM execution, P2P gossip).");
+    info!("  ✅ BlockProducer online (active-set proposer selection, VM execution, P2P gossip).");
+    info!("  ✅ Live PBFT prevote/precommit quorum gates canonical block commits.");
     info!("  ✅ Scheduler: 20 maintenance tasks registered.");
 
-    // ── Step 15: Consensus engine ─────────────────────────────────────────────
-    info!("🗂  [15/16] Wiring consensus engine (PoS-Normal mode)…");
-    run_consensus_engine()?;
+    // ── Step 15: Consensus status ─────────────────────────────────────────────
+    info!("🗂  [15/16] Live PBFT quorum voting and certificate verification active.");
 
     // ── Step 16: RPC server ───────────────────────────────────────────────────
-    info!("🔌 [16/16] Starting JSON-RPC server on 0.0.0.0:8545…");
+    let rpc_listen_addr = std::env::var("BLEEP_RPC_LISTEN_ADDR")
+        .unwrap_or_else(|_| "0.0.0.0:8545".to_string())
+        .parse::<std::net::SocketAddr>()
+        .map_err(|e| format!("Invalid BLEEP_RPC_LISTEN_ADDR: {}", e))?;
+    info!(
+        "🔌 [16/16] Starting JSON-RPC server on {}…",
+        rpc_listen_addr
+    );
 
     // Share atomic counters with the relay task (blocks/txs/height)
     let rpc_blocks = Arc::clone(&rpc_state.blocks_produced);
@@ -743,12 +1419,26 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let rpc_height = Arc::clone(&rpc_state.chain_height);
     let rpc_peers = Arc::clone(&rpc_state.peer_count);
 
-    // Seed peer counter from current P2P state
-    rpc_peers.store(p2p_node.peer_count(), std::sync::atomic::Ordering::Relaxed);
+    // Attach the live producer after it exists so the benchmark endpoint reports
+    // real block production and chain height rather than a NOT_READY stub.
+    let rpc_state = rpc_state.with_block_producer(Arc::clone(&block_producer));
+
+    let peer_count_node = Arc::clone(&p2p_node);
+    let peer_count_refresh = Arc::clone(&rpc_peers);
+    let peer_count_handle = tokio::spawn(async move {
+        let mut refresh = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            refresh.tick().await;
+            peer_count_refresh.store(
+                peer_count_node.peer_count(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    });
 
     let routes = rpc_routes_with_state(rpc_state);
     let rpc_handle = tokio::spawn(async move {
-        warp::serve(routes).run(([0, 0, 0, 0], 8545)).await;
+        warp::serve(routes).run(rpc_listen_addr).await;
     });
 
     info!("  ✅ RPC: /rpc/health  /rpc/telemetry  /rpc/state/{{address}}  /rpc/proof/{{address}}");
@@ -762,9 +1452,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     info!("");
     info!("🚀 ════════════════════════════════════════════════════════════════");
     info!("   BLEEP Node LIVE — Protocol Version 5 · Sprint 9 · Audit Complete");
-    info!(
-        "   Chain: BLEEP-PreTestnet-001  |  10 shards  |  1 validator (genesis)"
-    );
+    info!("   Chain: BLEEP-PreTestnet-001  |  10 shards  |  1 validator (genesis)");
     info!("══ Core RPC ═════════════════════════════════════════════════════════");
     info!("   Health:       http://0.0.0.0:8545/rpc/health");
     info!("   State:        http://0.0.0.0:8545/rpc/state/{{address}}");
@@ -807,7 +1495,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // it is NOT an MPC trusted-setup ceremony. See bleep-rpc/src/lib.rs: ceremony_status_route.
     info!("   STARK Setup:  http://0.0.0.0:8545/rpc/ceremony/status  [transparent — no MPC]");
     info!("   Benchmark:    http://0.0.0.0:8545/rpc/benchmark/latest");
-    info!("   Audit:        http://0.0.0.0:8545/rpc/audit/report");
     info!("══ DevNet UI ════════════════════════════════════════════════════════");
     info!("   Explorer:     http://0.0.0.0:8545/explorer");
     info!("   Faucet:       POST http://0.0.0.0:8545/faucet/{{address}}");
@@ -832,12 +1519,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // Persist state
     {
         let mut s = state.lock();
-        s.create_snapshot()
-            .unwrap_or_else(|e| warn!("State snapshot: {}", e));
-        info!(
-            "  ✅ State flushed to RocksDB (height={}).",
-            s.block_height()
-        );
+        match s.create_snapshot() {
+            Ok(snapshot_path) => info!(
+                "  ✅ State snapshot saved to {} (height={}).",
+                snapshot_path.display(),
+                s.block_height()
+            ),
+            Err(error) => warn!("State snapshot: {}", error),
+        }
     }
 
     // Persist governance
@@ -848,11 +1537,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // Abort background tasks
     producer_handle.abort();
     relay_handle.abort();
-    gossip_handle.abort();
     bridge_handle.abort();
     interval_handle.abort();
     block_sched_handle.abort();
     rpc_handle.abort();
+    peer_count_handle.abort();
     inbound_handle.abort();
     p2p_handle.shutdown().await;
 

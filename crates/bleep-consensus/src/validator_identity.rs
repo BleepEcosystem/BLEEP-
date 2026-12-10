@@ -24,8 +24,12 @@ pub struct ValidatorIdentity {
     /// Kyber-1024 public key for key encapsulation (post-quantum security)
     pub kyber_public_key: Vec<u8>,
 
-    /// Ed25519-style deterministic signing key for protocol messages
+    /// Hex-encoded SPHINCS+ public key used to verify validator signatures.
     pub signing_key_id: String,
+
+    /// Ristretto public key used to verify proposer VRF proofs.
+    #[serde(default)]
+    pub vrf_public_key: Vec<u8>,
 
     /// Stake amount in microBLEEP
     pub stake: u128,
@@ -81,6 +85,7 @@ impl ValidatorIdentity {
             id,
             kyber_public_key,
             signing_key_id,
+            vrf_public_key: Vec::new(),
             stake,
             state: ValidatorState::Inactive,
             reputation: 1.0,
@@ -91,6 +96,27 @@ impl ValidatorIdentity {
             exited_epoch: None,
             total_slashed: 0,
         })
+    }
+
+    pub fn new_with_vrf_public_key(
+        id: String,
+        kyber_public_key: Vec<u8>,
+        signing_key_id: String,
+        vrf_public_key: Vec<u8>,
+        stake: u128,
+        joined_epoch: u64,
+    ) -> Result<Self, String> {
+        let mut identity = Self::new(
+            id,
+            kyber_public_key,
+            signing_key_id,
+            stake,
+            joined_epoch,
+        )?;
+        schnorrkel::PublicKey::from_bytes(&vrf_public_key)
+            .map_err(|error| format!("Invalid proposer VRF public key: {error}"))?;
+        identity.vrf_public_key = vrf_public_key;
+        Ok(identity)
     }
 
     /// Activate this validator for consensus participation.
@@ -280,6 +306,7 @@ impl fmt::Display for ValidatorState {
 ///
 /// SAFETY: This is the authoritative validator set.
 /// All consensus operations reference this registry.
+#[derive(Clone)]
 pub struct ValidatorRegistry {
     /// Map of validator ID to validator identity
     validators: HashMap<String, ValidatorIdentity>,
@@ -307,6 +334,51 @@ impl ValidatorRegistry {
         }
     }
 
+    /// Encode the canonical validator set for durable local storage.
+    pub fn to_persistent_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut validators = self.validators.values().cloned().collect::<Vec<_>>();
+        validators.sort_by(|left, right| left.id.cmp(&right.id));
+        serde_json::to_vec(&ValidatorRegistrySnapshot {
+            version: 1,
+            validators,
+        })
+        .map_err(|error| format!("Serialize validator registry: {error}"))
+    }
+
+    /// Restore a registry and rebuild derived active-set indexes from identities.
+    pub fn from_persistent_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let snapshot: ValidatorRegistrySnapshot = serde_json::from_slice(bytes)
+            .map_err(|error| format!("Deserialize validator registry: {error}"))?;
+        if snapshot.version != 1 {
+            return Err(format!(
+                "Unsupported validator registry version {}",
+                snapshot.version
+            ));
+        }
+
+        let mut registry = Self::new();
+        for validator in snapshot.validators {
+            if validator.id.is_empty() || validator.stake == 0 {
+                return Err("Persisted validator identity has an empty ID or zero stake".into());
+            }
+            if validator.can_participate() {
+                registry.total_active_stake = registry
+                    .total_active_stake
+                    .checked_add(validator.stake)
+                    .ok_or_else(|| "Persisted active validator stake overflow".to_string())?;
+                registry.active_validators.insert(validator.id.clone());
+            }
+            if registry
+                .validators
+                .insert(validator.id.clone(), validator)
+                .is_some()
+            {
+                return Err("Persisted validator registry contains duplicate IDs".into());
+            }
+        }
+        Ok(registry)
+    }
+
     /// Number of validators participating in the current active set.
     pub fn active_validator_count(&self) -> u32 {
         self.active_validators.len() as u32
@@ -327,6 +399,10 @@ impl ValidatorRegistry {
     /// Get a validator by ID (immutable reference).
     pub fn get(&self, id: &str) -> Option<&ValidatorIdentity> {
         self.validators.get(id)
+    }
+
+    pub fn get_all_validators(&self) -> Vec<&ValidatorIdentity> {
+        self.validators.values().collect()
     }
 
     /// Get a validator by ID (mutable reference).
@@ -441,6 +517,15 @@ impl ValidatorRegistry {
             .collect()
     }
 
+    /// Check whether `signing_key_id` belongs to an active validator.
+    pub fn has_active_signing_key(&self, signing_key_id: &str) -> bool {
+        self.get_active_validators().iter().any(|validator| {
+            validator
+                .signing_key_id
+                .eq_ignore_ascii_case(signing_key_id)
+        })
+    }
+
     /// Get total stake of all active validators.
     pub fn total_active_stake(&self) -> u128 {
         self.total_active_stake
@@ -460,6 +545,12 @@ impl ValidatorRegistry {
     pub fn can_participate(&self, id: &str) -> bool {
         self.get(id).map(|v| v.can_participate()).unwrap_or(false)
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ValidatorRegistrySnapshot {
+    version: u32,
+    validators: Vec<ValidatorIdentity>,
 }
 
 impl Default for ValidatorRegistry {

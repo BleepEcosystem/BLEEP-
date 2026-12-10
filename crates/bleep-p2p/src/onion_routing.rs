@@ -165,8 +165,9 @@ impl OnionRouter {
 
             // The payload for the next (outer) layer includes this encrypted layer
             let last_layer = layers.last().expect("just pushed a layer, cannot be empty");
-            current_payload = bincode::serde::encode_to_vec(last_layer, bincode::config::standard())
-                .map_err(|e| P2PError::Serialization(e.to_string()))?;
+            current_payload =
+                bincode::serde::encode_to_vec(last_layer, bincode::config::standard())
+                    .map_err(|e| P2PError::Serialization(e.to_string()))?;
         }
 
         // Layers are currently innermost-first; reverse so [0] is the outermost
@@ -223,8 +224,9 @@ impl OnionRouter {
                 peer_id: first_hop_id.to_string(),
             })?;
 
-        let outer_bytes = bincode::serde::encode_to_vec(&circuit.layers[0], bincode::config::standard())
-            .map_err(|e| P2PError::Serialization(e.to_string()))?;
+        let outer_bytes =
+            bincode::serde::encode_to_vec(&circuit.layers[0], bincode::config::standard())
+                .map_err(|e| P2PError::Serialization(e.to_string()))?;
 
         if !self.message_protocol.has_session(first_hop_id) {
             return Err(P2PError::PeerNotFound {
@@ -253,21 +255,20 @@ impl OnionRouter {
 mod tests {
     use super::*;
     use crate::peer_manager::{PeerManager, PeerManagerConfig};
-    use crate::quantum_crypto::{derive_key, Ed25519Keypair, KyberKeypair};
+    use crate::quantum_crypto::{KyberKeypair, SphincsKeypair};
 
     fn make_router() -> (OnionRouter, Arc<PeerManager>) {
         let local = NodeId::random();
         let (pm, _) = PeerManager::new(local.clone(), PeerManagerConfig::default());
-        let ed = Ed25519Keypair::generate();
+        let identity = SphincsKeypair::generate();
         let kyber = KyberKeypair::generate();
-        let (mp, _) = MessageProtocol::new(ed, kyber, pm.clone());
+        let (mp, _) = MessageProtocol::new(identity, SphincsKeypair::generate(), kyber, pm.clone());
         let scoring = Arc::new(PeerScoring::new());
         (OnionRouter::new(pm.clone(), mp, scoring), pm)
     }
 
     fn fake_secret(seed: u8) -> Vec<u8> {
-        let mut s = vec![seed; 32];
-        s
+        vec![seed; 32]
     }
 
     #[test]
@@ -291,7 +292,6 @@ mod tests {
     #[test]
     fn test_wrap_and_peel_roundtrip() {
         let (router, _) = make_router();
-        let local = NodeId::random();
 
         let relay1 = NodeId::random();
         let relay2 = NodeId::random();
@@ -310,7 +310,10 @@ mod tests {
         let decrypted_outer = aes_gcm_decrypt(&key1, &outer.encrypted_payload).unwrap();
 
         // The decrypted outer contains the inner OnionLayer serialised
-        let inner_layer: OnionLayer = bincode::serde::decode_from_slice(&decrypted_outer, bincode::config::standard()).map(|(v, _)| v).unwrap();
+        let inner_layer: OnionLayer =
+            bincode::serde::decode_from_slice(&decrypted_outer, bincode::config::standard())
+                .map(|(v, _)| v)
+                .unwrap();
 
         // Peel inner layer (relay2 peels it)
         let key2 = hop_key(&secrets[1], &relay2, 1);

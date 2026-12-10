@@ -251,7 +251,7 @@ impl ConsensusEngine for EmergencyPoWEngine {
             previous_hash,
             epoch_state.epoch_id,
             ConsensusMode::EmergencyPow,
-            1,             // protocol_version
+            bleep_core::block::CURRENT_PROTOCOL_VERSION,
             String::new(), // shard_registry_root
             0,             // shard_id
             String::new(), // shard_state_root
@@ -294,7 +294,7 @@ impl ConsensusEngine for EmergencyPoWEngine {
         // Normalized to [0.0, 1.0]
         let max_difficulty = 30u32;
         let health = 1.0 - (self.difficulty as f64 / max_difficulty as f64);
-        health.max(0.0).min(1.0)
+        health.clamp(0.0, 1.0)
     }
 }
 

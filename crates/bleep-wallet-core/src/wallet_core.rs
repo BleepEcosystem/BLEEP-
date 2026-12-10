@@ -11,7 +11,7 @@
 //!
 //! All signing goes through `bleep_crypto::tx_signer::sign_tx_payload`, which
 //! calls the production SPHINCS+-SHAKE-256f-simple detached-sign API and
-//! returns the 7,856-byte signature.  The old stub that returned the raw
+//! returns the 49,088-byte signature.  The old stub that returned the raw
 //! private key bytes has been removed.
 //!
 //! ## BIP-39 entropy
@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bip39::{Language, Mnemonic};
-use pqcrypto_kyber::kyber1024::{decapsulate, encapsulate, keypair};
+use pqcrypto_mlkem::mlkem1024::{decapsulate, encapsulate, keypair};
 use pqcrypto_traits::kem::{Ciphertext as _, PublicKey as _, SecretKey as _, SharedSecret as _};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -179,10 +179,13 @@ pub enum WalletError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
     pub id:        String,
+    pub chain_id:  String,
     pub from:      String,
     pub to:        String,
     pub amount:    f64,
     pub fee:       f64,
+    pub timestamp: u64,
+    pub nonce:     u64,
     pub signature: Vec<u8>,
 }
 
@@ -299,9 +302,9 @@ impl Wallet {
         let kyber_seed = pbkdf2_expand(&self.public_key, b"bleep-kyber-auth-v1");
         let (ky_pk, ky_sk) = keypair_from_seed(&kyber_seed)?;
 
-        let ky_pub = pqcrypto_kyber::kyber1024::PublicKey::from_bytes(&ky_pk)
+        let ky_pub = pqcrypto_mlkem::mlkem1024::PublicKey::from_bytes(&ky_pk)
             .map_err(|_| WalletError::QuantumSecurityError)?;
-        let ky_sec = pqcrypto_kyber::kyber1024::SecretKey::from_bytes(&ky_sk)
+        let ky_sec = pqcrypto_mlkem::mlkem1024::SecretKey::from_bytes(&ky_sk)
             .map_err(|_| WalletError::QuantumSecurityError)?;
 
         let (shared_secret, ciphertext) = encapsulate(&ky_pub);
@@ -322,9 +325,9 @@ impl Wallet {
 
     /// Sign `tx` using SPHINCS+-SHAKE-256f-simple.
     ///
-    /// The canonical payload is `tx_signer::tx_payload(from, to, amount_micro, timestamp)`
+    /// The canonical payload binds chain ID, account, amount, timestamp, and nonce.
     /// — a SHA3-256 digest over the transaction fields.  The returned bytes are
-    /// the raw 7,856-byte SPHINCS+ detached signature.
+    /// the raw 49,088-byte SPHINCS+ detached signature.
     ///
     /// The private key is accessed through `Zeroizing<Vec<u8>>`; it is NOT
     /// copied or cloned — the slice reference is passed directly to
@@ -332,9 +335,14 @@ impl Wallet {
     pub fn sign_transaction(&self, tx: &Transaction) -> Result<Vec<u8>, WalletError> {
         // Convert float amount to u64 microBLEEP (8 decimals).
         let amount_micro = (tx.amount * 1e8) as u64;
-        let timestamp    = unix_ms();
-
-        let payload = tx_signer::tx_payload(&tx.from, &tx.to, amount_micro, timestamp);
+        let payload = tx_signer::tx_payload(
+            &tx.chain_id,
+            &tx.from,
+            &tx.to,
+            amount_micro,
+            tx.timestamp,
+            tx.nonce,
+        );
 
         let sig = tx_signer::sign_tx_payload(&payload, &self.private_key)
             .map_err(|e| WalletError::SigningError(e))?;
@@ -353,10 +361,14 @@ impl Wallet {
     /// canonical payload for this wallet's public key.
     pub fn verify_transaction_signature(&self, tx: &Transaction, sig: &[u8]) -> bool {
         let amount_micro = (tx.amount * 1e8) as u64;
-        // Verification uses the same zero timestamp for determinism.
-        // In production the timestamp must be included in the signed payload
-        // and transmitted alongside the signature.
-        let payload = tx_signer::tx_payload(&tx.from, &tx.to, amount_micro, 0);
+        let payload = tx_signer::tx_payload(
+            &tx.chain_id,
+            &tx.from,
+            &tx.to,
+            amount_micro,
+            tx.timestamp,
+            tx.nonce,
+        );
         tx_signer::verify_tx_signature(&payload, sig, &self.public_key)
     }
 
@@ -428,10 +440,7 @@ impl Wallet {
 ///
 /// `address = "BLEEP1" || hex( SHA256²(pk)[..20] )`
 fn derive_address(pk: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let first  = Sha256::digest(pk);
-    let second = Sha256::digest(&first);
-    format!("BLEEP1{}", hex::encode(&second[..20]))
+    bleep_crypto::derive_account_address(pk)
 }
 
 /// Current UNIX time in milliseconds.
@@ -498,7 +507,7 @@ fn keypair_from_seed(seed: &[u8; 64]) -> Result<(Vec<u8>, Vec<u8>), WalletError>
             private_key: private_key.as_bytes().to_vec(),
             mnemonic: mnemonic_obj,
         ai_decision_module: Arc::new(BLEEPAIDecisionModule::new()),
-        zkp_module: Arc::new(BLEEPZKPModule::new()),
+        zkp_module: Arc::new(BLEEPZKPModule::unconfigured()),
         consensus_module: Arc::new(Mutex::new(BLEEPAdaptiveConsensus::new())),
         bleep_connect: Arc::new(BLEEPConnect::new()),
         state_merkle: Arc::new(Mutex::new(StateMerkle::new())),
@@ -509,9 +518,9 @@ fn keypair_from_seed(seed: &[u8; 64]) -> Result<(Vec<u8>, Vec<u8>), WalletError>
     // 🔒 Quantum-Secure Authentication
     pub fn authenticate(&mut self, _credentials: &[u8]) -> Result<bool, WalletError> {
         // Use as_bytes for pqcrypto keys
-        let public_key = pqcrypto_kyber::kyber512::PublicKey::from_bytes(&self.public_key).map_err(|_| WalletError::QuantumSecurityError)?;
-        let secret_key = pqcrypto_kyber::kyber512::SecretKey::from_bytes(&self.private_key).map_err(|_| WalletError::QuantumSecurityError)?;
-        let (shared_secret, ciphertext): (pqcrypto_kyber::kyber512::SharedSecret, pqcrypto_kyber::kyber512::Ciphertext) = encapsulate(&public_key);
+        let public_key = pqcrypto_mlkem::mlkem1024::PublicKey::from_bytes(&self.public_key).map_err(|_| WalletError::QuantumSecurityError)?;
+        let secret_key = pqcrypto_mlkem::mlkem1024::SecretKey::from_bytes(&self.private_key).map_err(|_| WalletError::QuantumSecurityError)?;
+        let (shared_secret, ciphertext): (pqcrypto_mlkem::mlkem1024::SharedSecret, pqcrypto_mlkem::mlkem1024::Ciphertext) = encapsulate(&public_key);
         let decrypted_secret = decapsulate(&ciphertext, &secret_key);
         // Compare the shared secrets
         if decrypted_secret.as_bytes() == shared_secret.as_bytes() {

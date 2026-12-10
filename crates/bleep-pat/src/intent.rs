@@ -130,8 +130,9 @@ pub enum PATIntentKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PATIntent {
     /// The authenticated caller address.
-    /// In production this is verified against the transaction signature
-    /// before the intent reaches the PAT engine.
+    /// RPC callers must derive this from the signing wallet and verify the
+    /// domain-separated request signature before passing the intent to the
+    /// engine.
     pub caller: Address,
 
     /// The operation to perform.
@@ -143,7 +144,7 @@ pub struct PATIntent {
     /// Block number at submission (used for replay-protection window).
     pub block: u64,
 
-    /// Unique nonce for this caller (prevents replay within same block).
+    /// Unique wallet nonce for signed RPC calls.
     pub nonce: u64,
 }
 
@@ -170,7 +171,8 @@ impl PATIntent {
     /// Used for deduplication in the execution layer:
     /// `SHA-256(bincode(self))`
     pub fn canonical_hash(&self) -> [u8; 32] {
-        let bytes = bincode::serde::encode_to_vec(self, bincode::config::standard()).unwrap_or_default();
+        let bytes =
+            bincode::serde::encode_to_vec(self, bincode::config::standard()).unwrap_or_default();
         Sha256::digest(&bytes).into()
     }
 
@@ -202,20 +204,17 @@ impl PATIntent {
         burn_bps: u16,
         freezable: bool,
     ) -> Self {
-        Self::new(
-            caller,
-            PATIntentKind::CreateToken(CreateTokenIntent {
-                symbol: symbol.into(),
-                name: name.into(),
-                decimals,
-                total_supply_cap: cap,
-                burn_rate_bps: burn_bps,
-                freezable,
-            }),
-            50_000,
-            0,
-            0,
-        )
+        let symbol = symbol.into();
+        let kind = PATIntentKind::CreateToken(CreateTokenIntent {
+            symbol,
+            name: name.into(),
+            decimals,
+            total_supply_cap: cap,
+            burn_rate_bps: burn_bps,
+            freezable,
+        });
+        let gas_limit = crate::gas_model::PATGasModel::default().cost(&kind);
+        Self::new(caller, kind, gas_limit, 0, 0)
     }
 
     pub fn mint(caller: Address, symbol: impl Into<String>, to: Address, amount: u128) -> Self {

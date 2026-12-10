@@ -127,7 +127,7 @@ impl DecisionType {
             }
         }
         let hash = hasher.finalize();
-        hex::encode(&hash)
+        hex::encode(hash)
     }
 
     /// Serialize for signing
@@ -405,6 +405,12 @@ pub struct DecisionBatch {
     merkle_tree: Option<MerkleTree>,
 }
 
+impl Default for DecisionBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DecisionBatch {
     /// Create a new decision batch
     pub fn new() -> Self {
@@ -462,6 +468,10 @@ impl DecisionBatch {
     pub fn len(&self) -> usize {
         self.decisions.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.decisions.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -475,7 +485,7 @@ mod tests {
             new_mode: "PBFT".to_string(),
         };
 
-        let bytes = decision.to_bytes();
+        let bytes = decision.to_bytes().unwrap();
         assert!(!bytes.is_empty());
         assert_eq!(decision.decision_id().len(), 64); // hex-encoded SHA3-256
     }

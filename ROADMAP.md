@@ -26,7 +26,7 @@ This document describes the development trajectory for the BLEEP Quantum Trust N
 
 **Delivered:**
 - ✅ 19-crate Cargo workspace with acyclic dependency graph
-- ✅ `bleep-crypto`: SPHINCS+-SHAKE-256f-simple (FIPS 205), Kyber-1024 (FIPS 203), AES-256-GCM, SHA3-256, BLAKE3
+- ✅ `bleep-crypto`: SPHINCS+-SHAKE-256f-simple and ML-KEM-1024 (FIPS implementation conformance not claimed), AES-256-GCM, SHA3-256, BLAKE3
 - ✅ `bleep-core`: Block, ZKTransaction, mempool, networking stubs
 - ✅ Genesis configuration (`config/genesis.json`)
 - ✅ Constitutional parameters as Rust `const_assert!` — MAX_SUPPLY, MAX_INFLATION_RATE_BPS, FEE_BURN_BPS
@@ -57,7 +57,7 @@ This document describes the development trajectory for the BLEEP Quantum Trust N
 - ✅ `bleep-vm` v0.5: 7-tier intent-driven VM (Native / Router / EVM / WASM / STARK / AI-Advised / Cross-Chain); unified gas model; deterministic sandbox; `StateDiff`
 - ✅ `bleep-pat` v2: 6-layer intent-driven PAT engine; `PATRegistry`; `PATGasModel`
 - ✅ `bleep-interop`: All 10 BLEEP Connect sub-crates; Tier 4 instant intent pool; executor node
-- ✅ `bleep-p2p`: Kademlia DHT (k=20), Plumtree gossip (fanout=8), onion routing, Kyber session crypto
+- ✅ `bleep-p2p`: Kademlia DHT (k=20), Plumtree gossip (fanout=8), onion routing, ML-KEM session crypto
 - ✅ `bleep-economics` Phase 1–4: tokenomics, EIP-1559-style fee market, validator incentives, distribution
 - ✅ `bleep-auth`: credentials, JWT sessions, RBAC, validator binding, tamper-evident audit log, rate limiter
 - ✅ `bleep-scheduler`: 14 built-in protocol maintenance tasks
@@ -77,7 +77,7 @@ This document describes the development trajectory for the BLEEP Quantum Trust N
 - ✅ `bleep-state`: Cross-shard 2PC (`TwoPhaseCommitCoordinator`); locking; recovery; safety invariants
 - ✅ `bleep-state`: Advanced fault detector; self-healing orchestrator (Healthy → Degraded → Critical → Recovering); rollback engine; snapshot engine
 - ✅ `bleep-state`: Shard lifecycle (create, activate, deactivate); epoch binding; checkpoint; healing
-- ✅ `bleep-zkp`: Winterfell STARK block validity circuit (`BlockValidityAir`, `BlockValidityProver`, `BlockValidityVerifier`) — 48-column trace, FRI backend, BLAKE3 commitment hashing, no trusted setup
+- ✅ `bleep-zkp`: Winterfell 48-column bounded metadata AIR; legacy `STARK_V1` block-validity prover/verifier disabled because its AIR does not constrain validity
 - ✅ `bleep-ai` Phase 4: feature extractor; AI decision module; governance integration; `DeterministicInferenceEngine` (ONNX, 6 invariants, SHA3-256 model hash)
 - ✅ `bleep-governance` Phase 5: Autonomous Protocol Improvement Proposals (APAIPs); safety constraints; deterministic activation
 - ✅ `bleep-economics` Phase 5: oracle bridge; game-theoretic safety proofs (`SafetyVerifier`)
@@ -97,8 +97,8 @@ This document describes the development trajectory for the BLEEP Quantum Trust N
 - ✅ `bleep-crypto` fuzz targets: transaction signing, Merkle commitment
 - ✅ `bleep-state`: 40+ property-based tests (`proptest_sprint8.rs`)
 - ✅ `tests/sprint9_integration.rs`: end-to-end suite — validator lifecycle, cross-shard 2PC, governance, RPC
-- ✅ Internal security audit: 2 Critical, 3 High, 4 Medium, 3 Low, 2 Informational — all Critical and High resolved
-- ✅ `docs/THREAT_MODEL.md`, `docs/SECURITY_AUDIT_SPRINT9.md`, `docs/CHAOS_TESTING.md`
+- ✅ Internal engineering audit completed — independent third-party audit pending
+- ✅ `docs/THREAT_MODEL.md`, `docs/CHAOS_TESTING.md`
 - ✅ `docs/specs/rpc_api_spec.md`, `docs/specs/state_transition.md`
 - ✅ `docs/tutorials/build_node.md`, `docs/tutorials/write_contract.md`
 - ✅ `docs/glossary.md`
@@ -171,7 +171,7 @@ This document describes the development trajectory for the BLEEP Quantum Trust N
 
 - 🔲 Mandatory SPHINCS+ signatures enforced for all transaction types
 - 🔲 Ed25519 sunset — removed from all code paths
-- 🔲 Kyber-1024 mandatory for all session key establishment (no classical KEM fallback)
+- 🔲 ML-KEM-1024 mandatory for all session key establishment (no classical KEM fallback)
 - 🔲 `bleep-vm` licence converts from BSL-1.1 to Apache-2.0 (2028-07-13 — automatic per licence terms)
 - 🔵 Governance vote: post-quantum cryptography enforcement across all BLEEP Connect bridge tiers
 - 🔲 Quantum-safe ZK voting enforced for all governance proposals
@@ -200,8 +200,8 @@ These are honest gaps documented for contributors and researchers. See [`WHITEPA
 
 | Limitation | Impact | Mitigation Path |
 |---|---|---|
-| SPHINCS+ signatures are 49,856 bytes — no native aggregation | SAL reduces gossip to ~320 KB/block via Blake3 Merkle commitment over SHA3-256(sig_i); receivers verify via STARK-committed sig_commitment_root | ✅ Resolved (Sprint 10) — hash-based Merkle aggregation (O(log n) validator vote bandwidth) remains Phase 8 research |
-| TPS figures are simulated, not measured | Projected 10,921 avg TPS — actual performance unknown until public testnet | Public testnet measurement in Phase 6 |
+| SPHINCS+ signatures are 49,856 bytes — no native aggregation | SAL proposes compact gossip, but the STARK does not prove signature validity or commitment-root derivation | Full signature-fetch and conventional validation path required |
+| Projected TPS figures are simulated, not measured network capacity | Projections show 10,921 average TPS; local single-node CLI benchmark measured 6.43 sequential / 26.33 concurrent TPS | Multi-validator and public-testnet throughput measurement remains outstanding |
 | Ed25519 still present in Cargo.toml | Contradicts "no classical fallback" until Phase 9 sunset | Explicit sunset in Phase 9; quantum feature flag enforces PQ on sensitive paths now |
 | STARK proof size larger than SNARKs | ~100 KB per proof vs SNARKs; offset by no trusted setup requirement | Accepted design trade-off; documented in whitepaper |
 
@@ -213,7 +213,7 @@ These are honest gaps documented for contributors and researchers. See [`WHITEPA
 - ✅ `bleep-crypto` fuzz targets: transaction signing, Merkle commitment
 - ✅ `bleep-state`: 40+ property-based tests (`proptest_sprint8.rs`)
 - ✅ `tests/sprint9_integration.rs`: end-to-end integration suite
-- ✅ `docs/THREAT_MODEL.md`, `docs/SECURITY_AUDIT_SPRINT9.md`
+- ✅ `docs/THREAT_MODEL.md`
 - ✅ All `docs/specs/` and `docs/tutorials/` placeholders replaced with full content
 - ✅ `docs/glossary.md` populated
 - ✅ Per-crate `README.md` files for all 18 workspace crates
@@ -276,7 +276,7 @@ These are honest gaps documented for contributors and researchers. See [`WHITEPA
 
 - 🔲 Mandatory Falcon signatures for all transaction types (Ed25519 sunset)
 - 🔲 SPHINCS+ state root signing enforced for all validators
-- 🔲 Kyber-1024 mandatory for all session key establishment
+- 🔲 ML-KEM-1024 mandatory for all session key establishment
 - 🔲 `bleep-vm` licence converts from BSL-1.1 to Apache-2.0 (2028-07-13)
 - 🔵 Governance vote: post-quantum cryptography enforcement across BLEEP Connect bridges
 - 🔲 Quantum-safe ZK voting for all governance proposals

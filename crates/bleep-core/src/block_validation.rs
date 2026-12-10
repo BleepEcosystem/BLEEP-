@@ -6,18 +6,21 @@ use rayon::prelude::*;
 pub struct BlockValidator;
 
 impl BlockValidator {
-    /// **Validate block integrity (Signature + Fiat-Shamir ZKP)**
+    /// **Validate block integrity (SPHINCS+ signature + extended STARK)**
     ///
     /// SAFETY: Rejects blocks with invalid signatures or ZK proofs.
     /// This is a mandatory check before adding a block to the chain.
     ///
     /// ## ZKP check
-    /// `verify_zkp()` validates either the legacy 64-byte Fiat-Shamir
-    /// commitment from `generate_zkp()` or the Winterfell STARK envelope
-    /// emitted by `BlockProducer`. The proof binds block fields, validator
-    /// identity, and tx count. An empty proof is allowed only for unsigned
-    /// genesis blocks.
+    /// `verify_zkp()` validates the extended Winterfell STARK envelope emitted
+    /// by `BlockProducer`. An empty proof is allowed only for unsigned genesis
+    /// blocks.
     pub fn validate_block(block: &Block, public_key: &[u8]) -> bool {
+        if !Self::verify_merkle_root(block) {
+            log::error!("Block {} transaction Merkle root mismatch", block.index);
+            return false;
+        }
+
         // Verify validator signature (quantum-secure)
         match block.verify_signature(public_key) {
             Ok(valid) => {
@@ -41,11 +44,23 @@ impl BlockValidator {
             return false;
         }
 
+        // Compact gossip is never execution-authenticated unless the full
+        // transaction bodies and signatures are obtained and verified. Reject
+        // stripped txs before applying any state transition.
+        if !block.transactions.is_empty()
+            && block.transactions.iter().all(|tx| tx.signature.is_empty())
+        {
+            log::error!(
+                "Block {} contains stripped transaction bodies without SAL authentication",
+                block.index
+            );
+            return false;
+        }
+
         // ── Verify SAL commitment root ────────────────────────────────────
         // If sig_commitment_root is set (non-zero), verify it matches the
-        // actual transaction signatures. For gossip-stripped blocks (tx.signature
-        // is empty), the root is already bound into the SPHINCS+ block signature
-        // and the extended STARK proof, so we trust the ZKP path above.
+        // actual transaction signatures. Stripped compact-gossip blocks are
+        // rejected above and must not be trusted.
         if !Self::verify_sig_commitment_root(block) {
             log::error!(
                 "Block {} sig_commitment_root verification failed",
@@ -55,20 +70,37 @@ impl BlockValidator {
         }
 
         // Verify individual transaction signatures in parallel.
-        // Skipped for gossip-stripped blocks (empty signatures) — the SAL root
-        // and STARK proof guarantee signature availability and correctness.
-        let all_sigs_stripped = block.transactions.iter().all(|tx| tx.signature.is_empty());
-        if !all_sigs_stripped {
-            if !Self::verify_transaction_signatures(&block.transactions) {
-                log::error!(
-                    "Block {} contains invalid transaction signatures",
-                    block.index
-                );
-                return false;
-            }
+        if !Self::verify_transaction_signatures(&block.transactions) {
+            log::error!(
+                "Block {} contains invalid transaction signatures",
+                block.index
+            );
+            return false;
         }
 
         true
+    }
+
+    /// Validate a block only if its embedded proposer key belongs to the
+    /// validator set selected for the block's epoch.
+    pub fn validate_block_with_validator_set(block: &Block, validator_keys: &[Vec<u8>]) -> bool {
+        let Some(signer_key) = block
+            .validator_signature
+            .get(..crate::block::SPHINCS_PK_LEN)
+        else {
+            return false;
+        };
+        if !validator_keys
+            .iter()
+            .any(|registered_key| registered_key.as_slice() == signer_key)
+        {
+            log::error!(
+                "Block {} signer is not a member of its epoch validator set",
+                block.index
+            );
+            return false;
+        }
+        Self::validate_block(block, signer_key)
     }
 
     /// Verify that `block.sig_commitment_root` is consistent with the transaction
@@ -83,25 +115,40 @@ impl BlockValidator {
     ///   extended STARK proof (already verified above); return true.
     pub fn verify_sig_commitment_root(block: &Block) -> bool {
         let zero_root = [0u8; 32];
+        if !block.transactions.is_empty() && block.sig_commitment_root == zero_root {
+            log::error!(
+                "Block {} has non-empty txs but no authenticated SAL commitment root",
+                block.index
+            );
+            return false;
+        }
         if block.sig_commitment_root == zero_root {
             // Genesis block or block without SAL — no commitment to verify.
             return true;
         }
 
         // Count how many transactions have real signatures.
-        let sig_count = block.transactions.iter()
+        let sig_count = block
+            .transactions
+            .iter()
             .filter(|tx| !tx.signature.is_empty())
             .count();
 
         if sig_count == 0 {
-            // All signatures stripped — block was received via compact gossip.
-            // The sig_commitment_root is authenticated by the SPHINCS+ block
-            // signature and the extended STARK proof verified above.
-            return true;
+            if block.transactions.is_empty() {
+                return true;
+            }
+            log::error!(
+                "Block {} received compact-gossip txs without authenticated SAL data",
+                block.index
+            );
+            return false;
         }
 
         // Proposer path: we have the raw signatures; recompute and compare.
-        let raw_sigs: Vec<Vec<u8>> = block.transactions.iter()
+        let raw_sigs: Vec<Vec<u8>> = block
+            .transactions
+            .iter()
             .map(|tx| tx.signature.clone())
             .collect();
 
@@ -125,6 +172,12 @@ impl BlockValidator {
             .par_iter()
             .map(|tx| tx.verify_signature())
             .all(|valid| valid)
+    }
+
+    /// Recompute the transaction Merkle root from the block body.
+    pub fn verify_merkle_root(block: &Block) -> bool {
+        let computed = Block::calculate_merkle_root(&block.transactions);
+        computed == block.merkle_root
     }
 
     /// **AI-based anomaly detection for malicious blocks**
@@ -233,14 +286,25 @@ impl BlockValidator {
         true
     }
 
+    fn validate_chain_id(prev_block: &Block, block: &Block) -> bool {
+        !block.chain_id.is_empty()
+            && block.chain_id == prev_block.chain_id
+            && block
+                .transactions
+                .iter()
+                .all(|transaction| transaction.chain_id == block.chain_id)
+    }
+
     /// **Full block validation pipeline**
     ///
-    /// SAFETY: Executes all validation steps in strict order:
-    /// 1. Signature validation
-    /// 2. Link validation
-    /// 3. Network consensus checks
-    /// 4. AI anomaly detection
+    /// SAFETY: Checks chain identity, then executes all validation steps in
+    /// strict order: signature, link, network consensus, and anomaly checks.
     pub fn validate_full_block(prev_block: &Block, block: &Block, public_key: &[u8]) -> bool {
+        if !Self::validate_chain_id(prev_block, block) {
+            log::error!("Block {} has an invalid chain ID", block.index);
+            return false;
+        }
+
         // Step 1: Verify block signature
         if !Self::validate_block(block, public_key) {
             log::error!("Block {} failed signature validation", block.index);
@@ -271,5 +335,129 @@ impl BlockValidator {
         // All validations passed
         log::debug!("Block {} passed full validation pipeline", block.index);
         true
+    }
+
+    /// Full block validation using the validator set for the block's epoch.
+    pub fn validate_full_block_with_validator_set(
+        prev_block: &Block,
+        block: &Block,
+        validator_keys: &[Vec<u8>],
+    ) -> bool {
+        if !Self::validate_chain_id(prev_block, block) {
+            log::error!("Block {} has an invalid chain ID", block.index);
+            return false;
+        }
+
+        if !Self::validate_block_with_validator_set(block, validator_keys) {
+            log::error!(
+                "Block {} failed epoch validator-set signature validation",
+                block.index
+            );
+            return false;
+        }
+        if !Self::validate_block_link(prev_block, block)
+            || !Self::network_validate(block)
+            || !Self::ai_validate(block)
+        {
+            log::error!(
+                "Block {} failed link, network, or anomaly validation",
+                block.index
+            );
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::{Block, ConsensusMode, Transaction};
+
+    #[test]
+    fn reject_gossip_stripped_transactions_without_sal_authentication() {
+        let block = Block {
+            index: 1,
+            timestamp: 1,
+            chain_id: "test-chain".to_string(),
+            transactions: vec![Transaction {
+                chain_id: "test-chain".to_string(),
+                sender: "alice".to_string(),
+                receiver: "bob".to_string(),
+                amount: 5,
+                timestamp: 1,
+                nonce: 0,
+                signature: vec![],
+            }],
+            previous_hash: "prev".to_string(),
+            merkle_root: "merkle".to_string(),
+            validator_signature: vec![],
+            zk_proof: vec![],
+            epoch_id: 0,
+            consensus_mode: ConsensusMode::PosNormal,
+            protocol_version: 2,
+            shard_registry_root: "0".repeat(64),
+            shard_id: 0,
+            shard_state_root: "0".repeat(64),
+            sig_commitment_root: [0u8; 32],
+        };
+
+        assert!(!BlockValidator::verify_sig_commitment_root(&block));
+    }
+
+    #[test]
+    fn block_hash_changes_when_state_root_changes() {
+        let mut block_a = Block::new(1, vec![], "prev".to_string());
+        let mut block_b = block_a.clone();
+
+        block_a.shard_state_root = "0".repeat(64);
+        block_b.shard_state_root = "1".repeat(64);
+
+        assert_ne!(block_a.compute_hash(), block_b.compute_hash());
+    }
+
+    #[test]
+    fn block_hash_changes_when_chain_id_changes() {
+        let mut block = Block::new(1, vec![], "prev".to_string());
+        let original_hash = block.compute_hash();
+        block.chain_id = "another-chain".to_string();
+        assert_ne!(block.compute_hash(), original_hash);
+    }
+
+    #[test]
+    fn full_block_validation_rejects_wrong_chain_id() {
+        let previous = Block::genesis_for_chain("expected-chain");
+        let mut block = Block::new(1, vec![], previous.compute_hash());
+        block.chain_id = "other-chain".into();
+
+        assert!(!BlockValidator::validate_full_block(
+            &previous,
+            &block,
+            &[0; crate::block::SPHINCS_PK_LEN]
+        ));
+    }
+
+    #[test]
+    fn merkle_root_must_match_block_transactions() {
+        let mut block = Block::new(1, vec![], "prev".to_string());
+        assert!(BlockValidator::verify_merkle_root(&block));
+
+        block.merkle_root = "tampered".into();
+        assert!(!BlockValidator::verify_merkle_root(&block));
+    }
+
+    #[test]
+    fn epoch_validator_set_rejects_unregistered_block_signer() {
+        let mut block = Block::new(1, vec![], "prev".to_string());
+        block.validator_signature = vec![7; crate::block::SPHINCS_PK_LEN];
+
+        assert!(!BlockValidator::validate_block_with_validator_set(
+            &block,
+            &[vec![8; crate::block::SPHINCS_PK_LEN]]
+        ));
+        assert!(!BlockValidator::validate_block_with_validator_set(
+            &block,
+            &[]
+        ));
     }
 }

@@ -60,7 +60,7 @@ impl ChainId {
             ChainId::Sui => "sui",
             ChainId::Aptos => "aptos",
             ChainId::BLEEP => "bleep",
-            ChainId::Custom(id) => return Box::leak(format!("custom-{}", id).into_boxed_str()),
+            ChainId::Custom(id) => Box::leak(format!("custom-{}", id).into_boxed_str()),
         }
     }
 
@@ -151,7 +151,7 @@ impl UniversalAddress {
 
     pub fn hash(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hasher.update(&self.to_bytes());
+        hasher.update(self.to_bytes());
         let result = hasher.finalize();
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&result);
@@ -206,16 +206,19 @@ impl AssetId {
             asset_type: AssetType::ERC20,
         }
     }
+}
 
-    pub fn to_string(&self) -> String {
+impl fmt::Display for AssetId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.contract_address {
-            Some(addr) => format!(
+            Some(addr) => write!(
+                f,
                 "{}:{}:{}",
                 self.chain.canonical_name(),
                 addr,
                 self.token_id.as_deref().unwrap_or("0")
             ),
-            None => format!("{}:native", self.chain.canonical_name()),
+            None => write!(f, "{}:native", self.chain.canonical_name()),
         }
     }
 }
@@ -259,13 +262,13 @@ impl InstantIntent {
     pub fn calculate_id(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BLEEP-CONNECT-INTENT-V1:");
-        hasher.update(&self.source_chain.to_u32().to_be_bytes());
-        hasher.update(&self.dest_chain.to_u32().to_be_bytes());
-        hasher.update(&self.source_amount.to_be_bytes());
-        hasher.update(&self.sender.to_bytes());
-        hasher.update(&self.recipient.to_bytes());
-        hasher.update(&self.nonce.to_be_bytes());
-        hasher.update(&self.created_at.to_be_bytes());
+        hasher.update(self.source_chain.to_u32().to_be_bytes());
+        hasher.update(self.dest_chain.to_u32().to_be_bytes());
+        hasher.update(self.source_amount.to_be_bytes());
+        hasher.update(self.sender.to_bytes());
+        hasher.update(self.recipient.to_bytes());
+        hasher.update(self.nonce.to_be_bytes());
+        hasher.update(self.created_at.to_be_bytes());
 
         let result = hasher.finalize();
         let mut id = [0u8; 32];
@@ -523,9 +526,9 @@ impl ProofBatch {
         let mut hasher = Sha256::new();
         hasher.update(b"BLEEP-CONNECT-BATCH-V1:");
         for proof in &self.proofs {
-            hasher.update(&proof.proof_id);
+            hasher.update(proof.proof_id);
         }
-        hasher.update(&self.created_at.to_be_bytes());
+        hasher.update(self.created_at.to_be_bytes());
 
         let result = hasher.finalize();
         let mut id = [0u8; 32];
@@ -695,18 +698,19 @@ impl CommitmentBlock {
     pub fn calculate_hash(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BLEEP-CONNECT-BLOCK-V1:");
-        hasher.update(&self.block_number.to_be_bytes());
-        hasher.update(&self.timestamp.to_be_bytes());
-        hasher.update(&self.previous_hash);
+        hasher.update(self.block_number.to_be_bytes());
+        hasher.update(self.timestamp.to_be_bytes());
+        hasher.update(self.previous_hash);
 
         for commitment in &self.commitments {
-            hasher.update(&commitment.commitment_id);
+            hasher.update(commitment.commitment_id);
+            hasher.update([commitment.commitment_type as u8]);
+            hasher.update(commitment.data_hash);
+            hasher.update([commitment.layer]);
+            hasher.update(commitment.created_at.to_be_bytes());
         }
 
-        let result = hasher.finalize();
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&result);
-        hash
+        hasher.finalize().into()
     }
 }
 
@@ -720,6 +724,7 @@ pub struct StateCommitment {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum CommitmentType {
     InstantTransfer,
     ZKProofBatch,
@@ -830,6 +835,51 @@ pub mod constants {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn commitment_block(commitment: StateCommitment) -> CommitmentBlock {
+        CommitmentBlock {
+            block_number: 1,
+            timestamp: 2,
+            previous_hash: [3; 32],
+            commitments: vec![commitment],
+            validator_signatures: vec![],
+        }
+    }
+
+    fn sample_commitment() -> StateCommitment {
+        StateCommitment {
+            commitment_id: [4; 32],
+            commitment_type: CommitmentType::InstantTransfer,
+            data_hash: [5; 32],
+            layer: 6,
+            created_at: 7,
+        }
+    }
+
+    #[test]
+    fn commitment_block_hash_commits_to_every_commitment_field() {
+        let baseline = commitment_block(sample_commitment()).calculate_hash();
+
+        let mut changed = sample_commitment();
+        changed.commitment_id[0] ^= 1;
+        assert_ne!(baseline, commitment_block(changed).calculate_hash());
+
+        let mut changed = sample_commitment();
+        changed.commitment_type = CommitmentType::ZKProofBatch;
+        assert_ne!(baseline, commitment_block(changed).calculate_hash());
+
+        let mut changed = sample_commitment();
+        changed.data_hash[0] ^= 1;
+        assert_ne!(baseline, commitment_block(changed).calculate_hash());
+
+        let mut changed = sample_commitment();
+        changed.layer ^= 1;
+        assert_ne!(baseline, commitment_block(changed).calculate_hash());
+
+        let mut changed = sample_commitment();
+        changed.created_at ^= 1;
+        assert_ne!(baseline, commitment_block(changed).calculate_hash());
+    }
 
     #[test]
     fn test_chain_id_conversion() {

@@ -3,7 +3,7 @@ use serde_json::Value;
 use ethers::types::Address;
 use web3::types::U256;
 use log::{info, error};
-use pqcrypto_kyber::kyber512::{keypair, encapsulate, decapsulate};
+use pqcrypto_mlkem::mlkem1024::{keypair, encapsulate, decapsulate};
 use crate::{
     ai_decision::BLEEPAIDecisionModule,
     governance::SelfAmendingGovernance,
@@ -100,7 +100,7 @@ impl BLEEPAIOptimizer {
             ai_model: Box::new(AdvancedAIModel::new()),
             governance: SelfAmendingGovernance::new(),
             ai_decision: BLEEPAIDecisionModule::new(),
-            zkp_module: BLEEPZKPModule::new(),
+            zkp_module: BLEEPZKPModule::unconfigured(),
             interoperability: BLEEPInteroperabilityModule::new(),
             consensus: BLEEPAdaptiveConsensus::new(),
         }

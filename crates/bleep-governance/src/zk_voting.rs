@@ -376,21 +376,21 @@ impl ZKVotingEngine {
             return Err(ZKVotingError::VotingWindowClosed);
         }
 
-        // Verify nonce hasn't been used (replay resistance)
-        let nonce = ballot.encrypted_ballot.vote_commitment.nonce;
-        if self.used_nonces.contains(&nonce) {
-            return Err(ZKVotingError::VoteReplayDetected);
-        }
-
         // Check for double voting (same voter commits twice)
         let commitment_hash = &ballot.encrypted_ballot.vote_commitment.commitment_hash;
         let voters = self
             .proposal_voters
             .entry(ballot.proposal_id.clone())
-            .or_insert_with(HashSet::new);
+            .or_default();
 
         if voters.contains(commitment_hash) {
             return Err(ZKVotingError::DoubleVoteDetected);
+        }
+
+        // Verify nonce hasn't been used (replay resistance)
+        let nonce = ballot.encrypted_ballot.vote_commitment.nonce;
+        if self.used_nonces.contains(&nonce) {
+            return Err(ZKVotingError::VoteReplayDetected);
         }
 
         // Record vote
@@ -400,7 +400,7 @@ impl ZKVotingEngine {
         let ballots = self
             .proposal_ballots
             .entry(ballot.proposal_id.clone())
-            .or_insert_with(Vec::new);
+            .or_default();
         ballots.push(ballot);
 
         info!("Vote cast and recorded in ZK voting engine");

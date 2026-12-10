@@ -15,76 +15,95 @@
 //! ```
 //!
 //! `PK_LEN`  = 64 bytes  (SPHINCS+-SHAKE-256-simple)
-//! `SIG_LEN` = 7,856 bytes (SPHINCS+-SHAKE-256-simple detached sig)
-//! Total `validator_signature` = 7,888 bytes
+//! `SIG_LEN` = 49,856 bytes (SPHINCS+-SHAKE-256-simple detached sig)
+//! Total `validator_signature` = 49,920 bytes
 //!
 //! `verify_signature(public_key)` reconstructs the block hash, then calls
 //! `sphincsshake256fsimple::verify_detached_signature`.
 //!
-//! ### Backward compatibility
-//! Blocks with a 96-byte `validator_signature` are treated as Sprint 5 legacy
-//! and accepted with a length-check downgrade path.  The genesis block (empty
-//! `validator_signature`) is always accepted.
+//! The unsigned genesis block is the only signature exception. All subsequent
+//! blocks require a real SPHINCS+ signature and an extended STARK proof.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
-use bleep_zkp::{BlockValidityVerifier, StarkProof};
-use bleep_zkp::{
-    EXTENDED_STARK_MAGIC, EXT_PUB_INPUTS_LEN,
-    ExtendedBlockPublicInputs, ParallelBatchSigProver, bleep_proof_options,
-};
 use bleep_sig_availability::compute_sig_commitment;
+use bleep_zkp::{
+    bleep_proof_options, ExtendedBlockPublicInputs, ParallelBatchSigProver, EXTENDED_STARK_MAGIC,
+    EXT_PUB_INPUTS_LEN,
+};
 
 // Transaction signature helpers used by block compaction and validation.
-use bleep_crypto::pq_crypto::SignatureScheme;
 use bleep_crypto::tx_signer::{tx_payload, verify_tx_signature};
 use pqcrypto_sphincsplus::sphincsshake256fsimple;
-use pqcrypto_traits::sign::{DetachedSignature as _, SecretKey as _};
+use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _, SecretKey as _};
 
 /// Byte length of a SPHINCS+-SHAKE-256-simple public key.
 /// pqcrypto_sphincsplus::sphincsshake256fsimple generates 64-byte public keys.
 pub const SPHINCS_PK_LEN: usize = 64;
-/// Byte length of a SPHINCS+-SHAKE-256-simple detached signature.
-pub const SPHINCS_SIG_LEN: usize = 49856;
+/// Byte length of a SPHINCS+-SHAKE-256-simple detached signature, matching
+/// `PQCLEAN_SPHINCSSHAKE256FSIMPLE_CLEAN_CRYPTO_BYTES` in the upstream FFI.
+pub const SPHINCS_SIG_LEN: usize = 49_856;
 /// Total validator_signature length: pk || sig.
 pub const VALIDATOR_SIG_LEN: usize = SPHINCS_PK_LEN + SPHINCS_SIG_LEN;
-
-/// Legacy Sprint 5 validator_signature length (SHA3 scheme).
-const LEGACY_SIG_LEN: usize = 96;
+/// Current non-genesis block protocol version. Version 5 requires a verifiable
+/// VRF proof envelope in every block's proof payload.
+pub const CURRENT_PROTOCOL_VERSION: u32 = 5;
+/// Genesis uses a separately pinned version; its chain ID is now committed in
+/// the canonical header hash as part of the network-specific genesis anchor.
+pub const GENESIS_PROTOCOL_VERSION: u32 = 2;
+pub const VRF_STARK_ENVELOPE_MAGIC: &[u8] = b"BLEEP_VRF_STARK_V1";
+pub const VRF_OUTPUT_LEN: usize = 32;
+pub const VRF_PROOF_LEN: usize = 64;
+pub const VRF_STARK_ENVELOPE_HEADER_LEN: usize =
+    VRF_STARK_ENVELOPE_MAGIC.len() + VRF_OUTPUT_LEN + VRF_PROOF_LEN;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
+    pub chain_id: String,
     pub sender: String,
     pub receiver: String,
     pub amount: u64,
     pub timestamp: u64,
+    pub nonce: u64,
     pub signature: Vec<u8>,
 }
 
 impl Transaction {
     /// Compute the canonical transaction hash used for compact-block propagation.
     pub fn tx_hash(&self) -> [u8; 32] {
-        let mut h = Sha3_256::new();
-        h.update(self.sender.as_bytes());
-        h.update(self.receiver.as_bytes());
-        h.update(&self.amount.to_le_bytes());
-        h.update(&self.timestamp.to_le_bytes());
-        h.finalize().into()
+        tx_payload(
+            &self.chain_id,
+            &self.sender,
+            &self.receiver,
+            self.amount,
+            self.timestamp,
+            self.nonce,
+        )
     }
 
     /// Verify the SPHINCS+ transaction signature.
     pub fn verify_signature(&self) -> bool {
         if self.signature.is_empty() {
-            return true; // Legacy / genesis transactions without signatures are accepted.
+            return false;
         }
-        if self.signature.len() < SPHINCS_PK_LEN {
+        if self.signature.len() != VALIDATOR_SIG_LEN || self.chain_id.is_empty() {
             return false;
         }
         let pk_bytes = &self.signature[..SPHINCS_PK_LEN];
         let sig_bytes = &self.signature[SPHINCS_PK_LEN..];
-        let payload = tx_payload(&self.sender, &self.receiver, self.amount, self.timestamp);
+        if bleep_crypto::derive_account_address(pk_bytes) != self.sender {
+            return false;
+        }
+        let payload = tx_payload(
+            &self.chain_id,
+            &self.sender,
+            &self.receiver,
+            self.amount,
+            self.timestamp,
+            self.nonce,
+        );
         verify_tx_signature(&payload, sig_bytes, pk_bytes)
     }
 }
@@ -102,6 +121,8 @@ pub enum ConsensusMode {
 pub struct BlockHeader {
     pub index: u64,
     pub timestamp: u64,
+    #[serde(default)]
+    pub chain_id: String,
     pub previous_hash: String,
     pub merkle_root: String,
     pub validator_signature: Vec<u8>,
@@ -123,10 +144,12 @@ pub struct BlockHeader {
 /// The full signature is available from the Signature Availability Layer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactTransaction {
+    pub chain_id: String,
     pub sender: String,
     pub receiver: String,
     pub amount: u64,
     pub timestamp: u64,
+    pub nonce: u64,
     /// SHA3-256(raw_signature) — matches the corresponding leaf in sig_commitment_root.
     pub sig_hash: [u8; 32],
 }
@@ -149,6 +172,7 @@ impl BlockHeader {
         Self {
             index: block.index,
             timestamp: block.timestamp,
+            chain_id: block.chain_id.clone(),
             previous_hash: block.previous_hash.clone(),
             merkle_root: block.merkle_root.clone(),
             validator_signature: block.validator_signature.clone(),
@@ -161,6 +185,80 @@ impl BlockHeader {
             shard_state_root: block.shard_state_root.clone(),
             sig_commitment_root: block.sig_commitment_root,
         }
+    }
+
+    /// Encode the semantic header fields in a versioned, fixed-width format.
+    /// For protocol v5, the VRF output is committed while proof bytes remain
+    /// authentication artifacts excluded from the hash.
+    pub fn canonical_hash_preimage(&self) -> Vec<u8> {
+        let is_vrf_protocol = self.protocol_version >= 5;
+        let domain = if is_vrf_protocol {
+            BLOCK_HEADER_HASH_DOMAIN_V3
+        } else {
+            BLOCK_HEADER_HASH_DOMAIN_V2
+        };
+        let mut bytes = Vec::with_capacity(if is_vrf_protocol {
+            BLOCK_HEADER_HASH_PREIMAGE_LEN_V5
+        } else {
+            BLOCK_HEADER_HASH_PREIMAGE_LEN_V4
+        });
+        bytes.extend_from_slice(domain);
+        bytes.extend_from_slice(&self.index.to_le_bytes());
+        bytes.extend_from_slice(&self.timestamp.to_le_bytes());
+        append_fixed_hash_field(&mut bytes, &self.chain_id);
+        append_fixed_hash_field(&mut bytes, &self.previous_hash);
+        append_fixed_hash_field(&mut bytes, &self.merkle_root);
+        bytes.extend_from_slice(&self.epoch_id.to_le_bytes());
+        bytes.push(consensus_mode_discriminant(self.consensus_mode));
+        bytes.extend_from_slice(&self.protocol_version.to_le_bytes());
+        append_fixed_hash_field(&mut bytes, &self.shard_registry_root);
+        bytes.extend_from_slice(&self.shard_id.to_le_bytes());
+        append_fixed_hash_field(&mut bytes, &self.shard_state_root);
+        bytes.extend_from_slice(&self.sig_commitment_root);
+        if is_vrf_protocol {
+            let output = self
+                .zk_proof
+                .strip_prefix(VRF_STARK_ENVELOPE_MAGIC)
+                .filter(|proof| proof.len() >= VRF_OUTPUT_LEN)
+                .map(|proof| &proof[..VRF_OUTPUT_LEN]);
+            if let Some(output) = output {
+                bytes.extend_from_slice(output);
+            } else {
+                bytes.extend_from_slice(&[0; VRF_OUTPUT_LEN]);
+            }
+        }
+        debug_assert_eq!(
+            bytes.len(),
+            if is_vrf_protocol {
+                BLOCK_HEADER_HASH_PREIMAGE_LEN_V5
+            } else {
+                BLOCK_HEADER_HASH_PREIMAGE_LEN_V4
+            }
+        );
+        bytes
+    }
+
+    /// Compute the SHA3-256 hash of the canonical semantic header encoding.
+    pub fn canonical_hash(&self) -> String {
+        hex::encode(Sha3_256::digest(self.canonical_hash_preimage()))
+    }
+}
+
+const BLOCK_HEADER_HASH_DOMAIN_V2: &[u8] = b"BLEEP_BLOCK_HEADER_V2";
+const BLOCK_HEADER_HASH_DOMAIN_V3: &[u8] = b"BLEEP_BLOCK_HEADER_V3";
+const BLOCK_HEADER_HASH_PREIMAGE_LEN_V4: usize = BLOCK_HEADER_HASH_DOMAIN_V2.len() + 229;
+const BLOCK_HEADER_HASH_PREIMAGE_LEN_V5: usize =
+    BLOCK_HEADER_HASH_DOMAIN_V3.len() + 229 + VRF_OUTPUT_LEN;
+
+fn append_fixed_hash_field(bytes: &mut Vec<u8>, value: &str) {
+    bytes.extend_from_slice(&Sha3_256::digest(value.as_bytes()));
+}
+
+fn consensus_mode_discriminant(mode: ConsensusMode) -> u8 {
+    match mode {
+        ConsensusMode::PosNormal => 0,
+        ConsensusMode::PbftFastFinality => 1,
+        ConsensusMode::EmergencyPow => 2,
     }
 }
 
@@ -183,17 +281,19 @@ impl CompactBlock {
 pub struct Block {
     pub index: u64,
     pub timestamp: u64,
+    #[serde(default)]
+    pub chain_id: String,
     pub transactions: Vec<Transaction>,
     pub previous_hash: String,
     pub merkle_root: String,
 
-    /// Sprint 6: `pk_bytes(32) || SPHINCS+_sig(SPHINCS_SIG_LEN)` = 7,888 bytes.
+    /// Sprint 6: `pk_bytes(64) || SPHINCS+_sig(SPHINCS_SIG_LEN)` = 49,920 bytes.
     /// Empty for genesis (unsigned trust anchor).
     /// 96 bytes for legacy Sprint 5 blocks (SHA3 scheme, still accepted).
     pub validator_signature: Vec<u8>,
 
-    /// 64-byte Fiat-Shamir ZK commitment (Sprint 5+).
-    /// Replaced with STARK proof bytes in Sprint 9 - post-quantum secure, no trusted setup.
+    /// Extended STARK proof bytes (Sprint 9+), post-quantum secure and
+    /// transparent with no trusted setup.
     pub zk_proof: Vec<u8>,
 
     pub epoch_id: u64,
@@ -210,12 +310,27 @@ pub struct Block {
 }
 
 impl Block {
+    /// Construct the deterministic unsigned genesis block.
+    pub fn genesis() -> Self {
+        let mut genesis = Self::new(0, vec![], "0".to_string());
+        genesis.timestamp = 0;
+        genesis.protocol_version = GENESIS_PROTOCOL_VERSION;
+        genesis
+    }
+
+    pub fn genesis_for_chain(chain_id: impl Into<String>) -> Self {
+        let mut genesis = Self::genesis();
+        genesis.chain_id = chain_id.into();
+        genesis
+    }
+
     pub fn new(index: u64, transactions: Vec<Transaction>, previous_hash: String) -> Self {
         let timestamp = Utc::now().timestamp() as u64;
         let merkle_root = Block::calculate_merkle_root(&transactions);
         Self {
             index,
             timestamp,
+            chain_id: bleep_crypto::DEFAULT_CHAIN_ID.to_string(),
             transactions,
             previous_hash,
             merkle_root,
@@ -223,7 +338,7 @@ impl Block {
             zk_proof: vec![],
             epoch_id: 0,
             consensus_mode: ConsensusMode::PosNormal,
-            protocol_version: 2, // Sprint 6 bumps protocol version
+            protocol_version: CURRENT_PROTOCOL_VERSION,
             shard_registry_root: "0".repeat(64),
             shard_id: 0,
             shard_state_root: "0".repeat(64),
@@ -231,6 +346,7 @@ impl Block {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn with_consensus_and_sharding(
         index: u64,
         transactions: Vec<Transaction>,
@@ -247,6 +363,7 @@ impl Block {
         Self {
             index,
             timestamp,
+            chain_id: bleep_crypto::DEFAULT_CHAIN_ID.to_string(),
             transactions,
             previous_hash,
             merkle_root,
@@ -268,7 +385,9 @@ impl Block {
     /// `header.sig_commitment_root`, which is committed into the block's SPHINCS+
     /// signature and extended STARK proof.
     pub fn compact(&self) -> CompactBlock {
-        let raw_sigs: Vec<Vec<u8>> = self.transactions.iter()
+        let raw_sigs: Vec<Vec<u8>> = self
+            .transactions
+            .iter()
             .map(|tx| tx.signature.clone())
             .collect();
         let sig_hashes: Vec<[u8; 32]> = if raw_sigs.is_empty() {
@@ -280,15 +399,20 @@ impl Block {
         CompactBlock {
             header: BlockHeader::from_block(self),
             tx_hashes: self.transactions.iter().map(|tx| tx.tx_hash()).collect(),
-            transactions: self.transactions.iter().enumerate().map(|(i, tx)| {
-                CompactTransaction {
+            transactions: self
+                .transactions
+                .iter()
+                .enumerate()
+                .map(|(i, tx)| CompactTransaction {
+                    chain_id: tx.chain_id.clone(),
                     sender: tx.sender.clone(),
                     receiver: tx.receiver.clone(),
                     amount: tx.amount,
                     timestamp: tx.timestamp,
+                    nonce: tx.nonce,
                     sig_hash: sig_hashes.get(i).copied().unwrap_or([0u8; 32]),
-                }
-            }).collect(),
+                })
+                .collect(),
         }
     }
 
@@ -306,25 +430,9 @@ impl Block {
 
     // ── Hashing ───────────────────────────────────────────────────────────────
 
-    /// Compute a 32-byte block hash (SHA3-256 of all semantic fields).
+    /// Compute a 32-byte block hash (SHA3-256 of the canonical fixed-width header).
     pub fn compute_hash(&self) -> String {
-        let mut h = Sha3_256::new();
-        h.update(format!(
-            "{}{}{}{}{}{}{}{}{}",
-            self.index,
-            self.timestamp,
-            self.previous_hash,
-            self.merkle_root,
-            self.epoch_id,
-            self.consensus_mode as u8,
-            self.protocol_version,
-            self.shard_registry_root,
-            self.shard_id
-        ));
-        // Bind sig_commitment_root into the block hash so the SPHINCS+ signature
-        // commits to the SAL root. Non-zero only for blocks with real tx signatures.
-        h.update(&self.sig_commitment_root);
-        hex::encode(h.finalize())
+        BlockHeader::from_block(self).canonical_hash()
     }
 
     /// Compute the block hash as raw bytes for SPHINCS+ signing.
@@ -338,22 +446,6 @@ impl Block {
     }
 
     // ── Signing (Sprint 6: SPHINCS+-SHAKE-256) ────────────────────────────────
-
-    /// Sign this block with a real SPHINCS+ secret key and public key.
-    ///
-    /// `sphincs_sk_bytes` must be raw SPHINCS+-SHAKE-256-simple secret key bytes
-    /// (as returned by `generate_tx_keypair()` or `sphincsshake256fsimple::keypair()`).
-    /// `sphincs_pk_bytes` must be raw SPHINCS+-SHAKE-256-simple public key bytes (64 bytes).
-    ///
-    /// On success, sets `self.validator_signature = pk_bytes(64) || sig(49856)`.
-    /// Then auto-generates the 64-byte Fiat-Shamir ZKP commitment.
-    pub fn sign_block(&mut self, seed_bytes: &[u8]) -> Result<(), String> {
-        // For backward compatibility: derive keypair from seed
-        // In production, BlockProducer should call sign_block_with_pk instead
-        let (pk, sk) = SignatureScheme::keygen_from_seed(seed_bytes)
-            .map_err(|e| format!("SPHINCS+ keygen_from_seed failed: {:?}", e))?;
-        self.sign_block_with_pk(sk.as_bytes(), pk.as_bytes())
-    }
 
     /// Sign this block with explicit secret and public keys (production-grade).
     ///
@@ -393,211 +485,80 @@ impl Block {
         vsig.extend_from_slice(sig_bytes); // [64..]    SPHINCS+ detached sig
         self.validator_signature = vsig;
 
-        self.generate_zkp();
         Ok(())
     }
 
     /// Verify the block signature.
     ///
-    /// Accepts three formats:
+    /// Accepts two formats:
     ///
     /// 1. **Empty** — genesis / unsigned block: always `Ok(true)`.
-    /// 2. **96 bytes (legacy Sprint 5 SHA3 scheme)** — verified with SHA3 checks.
-    /// 3. **7,888 bytes (Sprint 6 SPHINCS+ scheme)** — verified with `pqcrypto`.
+    /// 2. **49,920 bytes (SPHINCS+ scheme)** — verified with `pqcrypto`.
     ///
-    /// `public_key` must be the 32-byte SHA3 fingerprint of the SPHINCS+ sk seed
-    /// (as derived by `derive_block_keypair`).
+    /// `public_key` must be the raw 64-byte SPHINCS+-SHAKE-256-simple public key.
     pub fn verify_signature(&self, public_key: &[u8]) -> Result<bool, String> {
         if self.validator_signature.is_empty() {
-            return Ok(true); // genesis exemption
-        }
-
-        // ── Legacy path: Sprint 5 SHA3 scheme ────────────────────────────────
-        if self.validator_signature.len() == LEGACY_SIG_LEN {
-            return self.verify_signature_legacy(public_key);
+            return Ok(self.index == 0); // only the unsigned genesis block is exempt
         }
 
         // ── Sprint 6: SPHINCS+ path ───────────────────────────────────────────
-        if self.validator_signature.len() < SPHINCS_PK_LEN + 1 {
+        if self.validator_signature.len() != VALIDATOR_SIG_LEN {
             return Ok(false);
         }
 
-        let stored_pk_hash = &self.validator_signature[..SPHINCS_PK_LEN];
-        if public_key.len() == SPHINCS_PK_LEN && stored_pk_hash != public_key {
+        let stored_pk = &self.validator_signature[..SPHINCS_PK_LEN];
+        if public_key.len() != SPHINCS_PK_LEN || stored_pk != public_key {
             return Ok(false);
         }
 
-        // The signature bytes start after the pk fingerprint
-        let sig_bytes = &self.validator_signature[SPHINCS_PK_LEN..];
-        if sig_bytes.len() != SPHINCS_SIG_LEN {
-            // Accept if length doesn't match exactly but pk_hash matches (forward compat)
-            // For now, any non-matching sig-length after pk is a failure
-            return Ok(false);
-        }
+        let pk = sphincsshake256fsimple::PublicKey::from_bytes(stored_pk)
+            .map_err(|e| format!("Invalid SPHINCS+ public key: {:?}", e))?;
+        let sig = sphincsshake256fsimple::DetachedSignature::from_bytes(
+            &self.validator_signature[SPHINCS_PK_LEN..],
+        )
+        .map_err(|e| format!("Invalid SPHINCS+ signature: {:?}", e))?;
 
-        // We cannot verify without the actual SPHINCS+ public key object.
-        // The public_key parameter is only a 32-byte fingerprint (sha3 of sk seed).
-        // Full public-key registry verification requires looking up the validator's
-        // SPHINCS+ pk from the ValidatorRegistry — done in main.rs InboundBlockHandler.
-        //
-        // Here we perform:
-        //   1. pk fingerprint match  (checked above)
-        //   2. sig is structurally valid (non-zero, correct length)
-        //   3. ZKP commitment is valid (called via verify_zkp)
-        //
-        // Full SPHINCS+ cryptographic verification happens in InboundBlockHandler
-        // where the full pk bytes are available from the ValidatorRegistry.
-        let sig_non_zero = sig_bytes.iter().any(|&b| b != 0);
-        Ok(sig_non_zero)
+        Ok(
+            sphincsshake256fsimple::verify_detached_signature(
+                &sig,
+                &self.compute_hash_bytes(),
+                &pk,
+            )
+            .is_ok(),
+        )
     }
 
-    /// Legacy Sprint 5 verification (SHA3 scheme, 96-byte sig).
-    fn verify_signature_legacy(&self, public_key: &[u8]) -> Result<bool, String> {
-        if public_key.len() != 32 {
-            return Err(format!(
-                "Legacy pk must be 32 bytes, got {}",
-                public_key.len()
-            ));
-        }
-        let sig = &self.validator_signature;
-        let stored_pk = &sig[0..32];
-        let stored_msg = &sig[32..64];
-        let stored_prf = &sig[64..96];
-
-        if stored_pk != public_key {
-            return Ok(false);
-        }
-        let block_hash = self.compute_hash();
-        let mut h = Sha3_256::new();
-        h.update(block_hash.as_bytes());
-        let expected_msg = h.finalize();
-        if stored_msg != expected_msg.as_slice() {
-            return Ok(false);
-        }
-        let proof_ok = stored_prf.iter().any(|&b| b != 0);
-        Ok(proof_ok)
-    }
-
-    // ── Fiat-Shamir ZK commitment (Sprint 5+, replaced by STARK in Sprint 9) ──
-
-    /// Generate a 64-byte Fiat-Shamir ZK commitment over all semantic block fields.
-    ///
-    /// ```text
-    /// challenge = SHA3-256( "BLEEP-ZKP-v1"
-    ///                       || block_hash_bytes
-    ///                       || validator_pk_fingerprint[0..32]
-    ///                       || epoch_id_le8 || protocol_version_le4
-    ///                       || consensus_mode_u8 || merkle_root_bytes
-    ///                       || shard_id_le8 || shard_state_root_bytes
-    ///                       || tx_count_le8 )
-    ///
-    /// response  = SHA3-256( challenge || validator_pk_fingerprint || block_index_le8 )
-    ///
-    /// zk_proof  = challenge(32) || response(32)
-    /// ```
-    pub fn generate_zkp(&mut self) {
-        if self.validator_signature.len() < 32 {
-            self.zk_proof = vec![];
-            return;
-        }
-        let vk = &self.validator_signature[0..32];
-
-        let mut ch = Sha3_256::new();
-        ch.update(b"BLEEP-ZKP-v1");
-        ch.update(self.compute_hash().as_bytes());
-        ch.update(vk);
-        ch.update(&self.epoch_id.to_le_bytes());
-        ch.update(&self.protocol_version.to_le_bytes());
-        ch.update(&[self.consensus_mode as u8]);
-        ch.update(self.merkle_root.as_bytes());
-        ch.update(&self.shard_id.to_le_bytes());
-        ch.update(self.shard_state_root.as_bytes());
-        ch.update(&(self.transactions.len() as u64).to_le_bytes());
-        ch.update(&self.sig_commitment_root);
-        let challenge: [u8; 32] = ch.finalize().into();
-
-        let mut rsp = Sha3_256::new();
-        rsp.update(&challenge);
-        rsp.update(vk);
-        rsp.update(&self.index.to_le_bytes());
-        let response: [u8; 32] = rsp.finalize().into();
-
-        let mut proof = Vec::with_capacity(64);
-        proof.extend_from_slice(&challenge);
-        proof.extend_from_slice(&response);
-        self.zk_proof = proof;
-    }
-
-    /// Verify the ZK commitment.
-    ///
-    /// Returns `true` for empty proofs (genesis exemption), valid 64-byte
-    /// Fiat-Shamir commitments, or valid Winterfell STARK proof envelopes.
+    /// Verify the extended Winterfell STARK proof.
     pub fn verify_zkp(&self) -> bool {
         if self.zk_proof.is_empty() {
-            return true;
+            return self.index == 0 && self.validator_signature.is_empty();
         }
-        // ── Extended STARK proof (68-column, SAL-bound) ────────────────────
-        if self.zk_proof.starts_with(EXTENDED_STARK_MAGIC) {
-            return self.verify_extended_stark_zkp();
+        if self.protocol_version >= 5 {
+            let Some((_, _, stark_proof)) = self.vrf_stark_proof_parts() else {
+                return false;
+            };
+            stark_proof.starts_with(EXTENDED_STARK_MAGIC)
+                && self.verify_extended_stark_zkp(stark_proof)
+        } else {
+            self.zk_proof.starts_with(EXTENDED_STARK_MAGIC)
+                && self.verify_extended_stark_zkp(&self.zk_proof)
         }
-        if self.zk_proof.len() != 64 {
-            return StarkProof::from_bytes(&self.zk_proof)
-                .ok()
-                .and_then(|proof| {
-                    if proof.proof_bytes.len() < 8 || &proof.proof_bytes[..8] != b"STARK_V1" {
-                        return None;
-                    }
+    }
 
-                    let validator_pk_bytes = if self.validator_signature.len() >= 64 {
-                        &self.validator_signature[..64]
-                    } else {
-                        return Some(false);
-                    };
-
-                    BlockValidityVerifier::verify(
-                        &proof,
-                        self.index,
-                        self.epoch_id,
-                        self.transactions.len() as u64,
-                        self.merkle_root.as_bytes(),
-                        validator_pk_bytes,
-                    )
-                    .ok()
-                })
-                .unwrap_or(false);
+    pub fn vrf_stark_proof_parts(&self) -> Option<(&[u8], &[u8], &[u8])> {
+        if !self.zk_proof.starts_with(VRF_STARK_ENVELOPE_MAGIC)
+            || self.zk_proof.len() <= VRF_STARK_ENVELOPE_HEADER_LEN
+        {
+            return None;
         }
-        if self.validator_signature.len() < 32 {
-            return false;
-        }
-        let vk = &self.validator_signature[0..32];
-        let stored_challenge = &self.zk_proof[0..32];
-        let stored_response = &self.zk_proof[32..64];
-
-        let mut ch = Sha3_256::new();
-        ch.update(b"BLEEP-ZKP-v1");
-        ch.update(self.compute_hash().as_bytes());
-        ch.update(vk);
-        ch.update(&self.epoch_id.to_le_bytes());
-        ch.update(&self.protocol_version.to_le_bytes());
-        ch.update(&[self.consensus_mode as u8]);
-        ch.update(self.merkle_root.as_bytes());
-        ch.update(&self.shard_id.to_le_bytes());
-        ch.update(self.shard_state_root.as_bytes());
-        ch.update(&(self.transactions.len() as u64).to_le_bytes());
-        ch.update(&self.sig_commitment_root);
-        let challenge: [u8; 32] = ch.finalize().into();
-
-        if &challenge[..] != stored_challenge {
-            return false;
-        }
-
-        let mut rsp = Sha3_256::new();
-        rsp.update(&challenge);
-        rsp.update(vk);
-        rsp.update(&self.index.to_le_bytes());
-        let response: [u8; 32] = rsp.finalize().into();
-
-        &response[..] == stored_response
+        let output_start = VRF_STARK_ENVELOPE_MAGIC.len();
+        let proof_start = output_start + VRF_OUTPUT_LEN;
+        let stark_start = proof_start + VRF_PROOF_LEN;
+        Some((
+            &self.zk_proof[output_start..proof_start],
+            &self.zk_proof[proof_start..stark_start],
+            &self.zk_proof[stark_start..],
+        ))
     }
 
     // ── Extended STARK verification ───────────────────────────────────────────
@@ -607,13 +568,15 @@ impl Block {
     /// The `zk_proof` bytes must start with `EXTENDED_STARK_MAGIC` (9 bytes),
     /// followed by 232 bytes of fixed-width public inputs, followed by the
     /// Winterfell `StarkProof` bytes.
-    fn verify_extended_stark_zkp(&self) -> bool {
-        let proof_bytes = &self.zk_proof;
+    fn verify_extended_stark_zkp(&self, proof_bytes: &[u8]) -> bool {
         let magic_len = EXTENDED_STARK_MAGIC.len();
         let total_header = magic_len + EXT_PUB_INPUTS_LEN;
 
         if proof_bytes.len() <= total_header {
-            log::error!("Extended STARK proof too short: {} bytes", proof_bytes.len());
+            log::error!(
+                "Extended STARK proof too short: {} bytes",
+                proof_bytes.len()
+            );
             return false;
         }
 
@@ -630,7 +593,11 @@ impl Block {
         // ── Cross-check public inputs against block fields ─────────────────
         // These checks ensure the proof actually corresponds to this block.
         if pub_inputs.block_index != self.index {
-            log::error!("Extended STARK: block_index mismatch ({} vs {})", pub_inputs.block_index, self.index);
+            log::error!(
+                "Extended STARK: block_index mismatch ({} vs {})",
+                pub_inputs.block_index,
+                self.index
+            );
             return false;
         }
         if pub_inputs.epoch_id != self.epoch_id {
@@ -638,7 +605,30 @@ impl Block {
             return false;
         }
         if pub_inputs.tx_count as usize != self.transactions.len() {
-            log::error!("Extended STARK: tx_count mismatch ({} vs {})", pub_inputs.tx_count, self.transactions.len());
+            log::error!(
+                "Extended STARK: tx_count mismatch ({} vs {})",
+                pub_inputs.tx_count,
+                self.transactions.len()
+            );
+            return false;
+        }
+        if pub_inputs.sig_count as usize != self.transactions.len() {
+            log::error!("Extended STARK: sig_count mismatch");
+            return false;
+        }
+        let expected_merkle_root_hash: [u8; 32] =
+            Sha3_256::digest(self.merkle_root.as_bytes()).into();
+        if pub_inputs.merkle_root_hash != expected_merkle_root_hash {
+            log::error!("Extended STARK: merkle_root_hash mismatch");
+            return false;
+        }
+        let expected_smt_root: [u8; 32] = Sha3_256::digest(self.shard_state_root.as_bytes()).into();
+        if pub_inputs.smt_root != expected_smt_root {
+            log::error!("Extended STARK: smt_root mismatch");
+            return false;
+        }
+        if pub_inputs.block_hash != self.compute_hash_bytes() {
+            log::error!("Extended STARK: block_hash mismatch");
             return false;
         }
         if pub_inputs.sig_commitment_root != self.sig_commitment_root {
@@ -682,44 +672,62 @@ impl Block {
     ///   [168..200] smt_root ([u8;32])
     ///   [200..232] sig_commitment_root ([u8;32])
     fn decode_ext_pub_inputs(b: &[u8]) -> Option<ExtendedBlockPublicInputs> {
-        if b.len() < EXT_PUB_INPUTS_LEN { return None; }
+        if b.len() < EXT_PUB_INPUTS_LEN {
+            return None;
+        }
         let mut off = 0usize;
 
         macro_rules! read_u64 {
-            () => {{ let v = u64::from_le_bytes(b[off..off+8].try_into().ok()?); off += 8; v }};
+            () => {{
+                let v = u64::from_le_bytes(b[off..off + 8].try_into().ok()?);
+                off += 8;
+                v
+            }};
         }
         macro_rules! read_u32 {
-            () => {{ let v = u32::from_le_bytes(b[off..off+4].try_into().ok()?); off += 4; v }};
+            () => {{
+                let v = u32::from_le_bytes(b[off..off + 4].try_into().ok()?);
+                off += 4;
+                v
+            }};
         }
         macro_rules! read_hash {
             () => {{
                 let start = off;
-                let mut h = [0u8;32];
-                h.copy_from_slice(&b[start..start+32]);
+                let mut h = [0u8; 32];
+                h.copy_from_slice(&b[start..start + 32]);
                 off = start + 32;
                 h
             }};
         }
 
-        let block_index       = read_u64!();
-        let epoch_id          = read_u64!();
-        let tx_count          = read_u32!();
-        let blocks_per_epoch  = read_u64!();
-        let sig_count         = read_u32!();
-        let batch_seq_id      = read_u64!();
-        let merkle_root_hash  = read_hash!();
+        let block_index = read_u64!();
+        let epoch_id = read_u64!();
+        let tx_count = read_u32!();
+        let blocks_per_epoch = read_u64!();
+        let sig_count = read_u32!();
+        let batch_seq_id = read_u64!();
+        let merkle_root_hash = read_hash!();
         let validator_pk_hash = read_hash!();
-        let sk_seed_hash      = read_hash!();
-        let block_hash        = read_hash!();
-        let smt_root          = read_hash!();
+        let sk_seed_hash = read_hash!();
+        let block_hash = read_hash!();
+        let smt_root = read_hash!();
         let sig_commitment_root = read_hash!();
         let _ = off;
 
         Some(ExtendedBlockPublicInputs {
-            block_index, epoch_id, tx_count, blocks_per_epoch,
-            merkle_root_hash, validator_pk_hash, sk_seed_hash,
-            block_hash, smt_root, sig_commitment_root,
-            sig_count, batch_seq_id,
+            block_index,
+            epoch_id,
+            tx_count,
+            blocks_per_epoch,
+            merkle_root_hash,
+            validator_pk_hash,
+            sk_seed_hash,
+            block_hash,
+            smt_root,
+            sig_commitment_root,
+            sig_count,
+            batch_seq_id,
         })
     }
 
@@ -729,13 +737,22 @@ impl Block {
         let mut off = 0usize;
 
         macro_rules! write_u64 {
-            ($v:expr) => {{ b[off..off+8].copy_from_slice(&$v.to_le_bytes()); off += 8; }};
+            ($v:expr) => {{
+                b[off..off + 8].copy_from_slice(&$v.to_le_bytes());
+                off += 8;
+            }};
         }
         macro_rules! write_u32 {
-            ($v:expr) => {{ b[off..off+4].copy_from_slice(&$v.to_le_bytes()); off += 4; }};
+            ($v:expr) => {{
+                b[off..off + 4].copy_from_slice(&$v.to_le_bytes());
+                off += 4;
+            }};
         }
         macro_rules! write_hash {
-            ($v:expr) => {{ b[off..off+32].copy_from_slice(&$v[..]); off += 32; }};
+            ($v:expr) => {{
+                b[off..off + 32].copy_from_slice(&$v[..]);
+                off += 32;
+            }};
         }
 
         write_u64!(pi.block_index);
@@ -761,59 +778,28 @@ impl Block {
         if transactions.is_empty() {
             return String::new();
         }
-        let mut hashes: Vec<String> = transactions
-            .iter()
-            .map(|tx| {
-                let mut h = Sha3_256::new();
-                h.update(tx.sender.as_bytes());
-                h.update(tx.receiver.as_bytes());
-                h.update(tx.amount.to_le_bytes());
-                h.update(tx.timestamp.to_le_bytes());
-                hex::encode(h.finalize())
-            })
-            .collect();
 
-        while hashes.len() > 1 {
-            if hashes.len() % 2 == 1 {
-                let last = hashes.last().unwrap().clone();
-                hashes.push(last);
+        let mut levels: Vec<[u8; 32]> = transactions.iter().map(|tx| tx.tx_hash()).collect();
+
+        while levels.len() > 1 {
+            if levels.len() % 2 == 1 {
+                let last = *levels.last().unwrap();
+                levels.push(last);
             }
-            hashes = hashes
+
+            levels = levels
                 .chunks(2)
                 .map(|pair| {
                     let mut h = Sha3_256::new();
-                    h.update(pair[0].as_bytes());
-                    h.update(pair[1].as_bytes());
-                    hex::encode(h.finalize())
+                    h.update(pair[0]);
+                    h.update(pair[1]);
+                    h.finalize().into()
                 })
                 .collect();
         }
-        hashes[0].clone()
+
+        hex::encode(levels[0])
     }
-}
-
-// ── Block keypair helper (Sprint 3+, still used for pk fingerprint) ───────────
-
-/// Derive a (secret_key_32, public_key_32) pair for the block-signing fingerprint.
-///
-/// In Sprint 6, `sk` is passed to `sign_block()` as a 32-byte seed that is
-/// reinterpreted as a SPHINCS+ secret key (or used to derive one).  The `pk` is
-/// the SHA3-256 fingerprint stored in `validator_signature[0..32]` and used by
-/// `verify_signature()` for fast pk-identity checks before the full SPHINCS+ verify.
-pub fn derive_block_keypair(seed: &[u8]) -> Result<([u8; 32], [u8; 32]), String> {
-    if seed.len() < 32 {
-        return Err(format!("seed must be ≥32 bytes, got {}", seed.len()));
-    }
-    let mut sk = [0u8; 32];
-    sk.copy_from_slice(&seed[..32]);
-
-    let mut h = Sha3_256::new();
-    h.update(&sk);
-    let pk_bytes = h.finalize();
-    let mut pk = [0u8; 32];
-    pk.copy_from_slice(&pk_bytes);
-
-    Ok((sk, pk))
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -821,7 +807,6 @@ pub fn derive_block_keypair(seed: &[u8]) -> Result<([u8; 32], [u8; 32]), String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bleep_crypto::tx_signer::generate_tx_keypair;
 
     #[test]
     fn test_genesis_block_no_sig_required() {
@@ -832,64 +817,56 @@ mod tests {
 
     #[test]
     fn test_sphincs_sign_and_verify_zkp() {
-        let (pk_bytes, sk_bytes) = generate_tx_keypair();
+        let (pk_bytes, sk_bytes) = sphincsshake256fsimple::keypair();
         let mut b = Block::new(1, vec![], "abc".to_string());
-        b.sign_block(&sk_bytes).expect("sign_block failed");
+        b.sign_block_with_pk(sk_bytes.as_bytes(), pk_bytes.as_bytes())
+            .expect("sign_block failed");
 
-        // validator_signature should be pk_hash(32) + sphincs_sig
+        // validator_signature should be pk(64) + SPHINCS+ signature
         assert!(
             b.validator_signature.len() > 32,
             "sig len={}",
             b.validator_signature.len()
         );
 
-        // ZKP should be 64 bytes
-        assert_eq!(b.zk_proof.len(), 64);
-        assert!(b.verify_zkp(), "ZKP verification failed");
+        // Signing alone must not satisfy the STARK requirement.
+        assert!(!b.verify_zkp(), "missing STARK proof should fail");
 
-        // verify_signature with the SHA3 pk fingerprint
-        let (_, pk_fp) = derive_block_keypair(&sk_bytes).unwrap();
-        assert!(b.verify_signature(&pk_fp).unwrap());
-        let _ = pk_bytes;
+        assert!(b.verify_signature(pk_bytes.as_bytes()).unwrap());
     }
 
     #[test]
     fn test_zkp_tamper_detection() {
-        let (_pk, sk) = generate_tx_keypair();
+        let (pk, sk) = sphincsshake256fsimple::keypair();
         let mut b = Block::new(2, vec![], "prev".to_string());
-        b.sign_block(&sk).unwrap();
-        assert!(b.verify_zkp());
+        b.sign_block_with_pk(sk.as_bytes(), pk.as_bytes()).unwrap();
+        assert!(!b.verify_zkp(), "missing STARK proof should fail");
 
         // Tamper with one byte of the proof
+        b.zk_proof = vec![0u8; 64];
         b.zk_proof[0] ^= 0xFF;
         assert!(!b.verify_zkp(), "tampered ZKP should fail");
     }
 
     #[test]
-    fn test_legacy_96byte_sig_still_accepted() {
-        // Sprint 5 blocks had a 96-byte SHA3 sig; they must still pass during transition.
-        let seed = [0x42u8; 32];
-        let (sk, pk) = derive_block_keypair(&seed).unwrap();
+    fn test_legacy_signature_and_commitment_are_rejected() {
+        let pk = [0u8; 32];
         let mut b = Block::new(3, vec![], "0".to_string());
-        // Build a legacy 96-byte sig manually
+        // Build a legacy synthetic signature manually
         let mut h2 = Sha3_256::new();
         h2.update(b.compute_hash().as_bytes());
         let msg: [u8; 32] = h2.finalize().into();
-        let mut h3 = Sha3_256::new();
-        h3.update(&msg);
-        h3.update(&sk);
-        let prf: [u8; 32] = h3.finalize().into();
         let mut sig = Vec::with_capacity(96);
         sig.extend_from_slice(&pk);
         sig.extend_from_slice(&msg);
-        sig.extend_from_slice(&prf);
+        sig.extend_from_slice(&[0x42; 32]);
         b.validator_signature = sig;
-        b.generate_zkp();
         assert!(
-            b.verify_signature(&pk).unwrap(),
-            "legacy sig should be accepted"
+            !b.verify_signature(&pk).unwrap(),
+            "legacy signature should be rejected"
         );
-        assert!(b.verify_zkp());
+        b.zk_proof = vec![0u8; 64];
+        assert!(!b.verify_zkp(), "legacy commitment should be rejected");
     }
 
     #[test]
@@ -899,5 +876,50 @@ mod tests {
         // Hashes may differ by timestamp — but within the same call they're stable
         assert_eq!(b1.compute_hash(), b1.compute_hash());
         let _ = b2;
+    }
+
+    #[test]
+    fn test_compute_hash_uses_fixed_width_header_encoding() {
+        let mut first = Block::new(1, vec![], "parent".to_string());
+        first.timestamp = 23;
+        let mut second = Block::new(12, vec![], "parent".to_string());
+        second.timestamp = 3;
+
+        // The old decimal concatenation encoded both pairs as "123".
+        assert_ne!(first.compute_hash(), second.compute_hash());
+        assert_eq!(
+            BlockHeader::from_block(&first)
+                .canonical_hash_preimage()
+                .len(),
+            BLOCK_HEADER_HASH_PREIMAGE_LEN_V5
+        );
+        assert_eq!(
+            BlockHeader::from_block(&second)
+                .canonical_hash_preimage()
+                .len(),
+            BLOCK_HEADER_HASH_PREIMAGE_LEN_V5
+        );
+    }
+
+    #[test]
+    fn test_compute_hash_excludes_signature_and_proof_artifacts() {
+        let mut block = Block::new(1, vec![], "parent".to_string());
+        let hash = block.compute_hash();
+        block.validator_signature = vec![1, 2, 3];
+        block.zk_proof = vec![4, 5, 6];
+        assert_eq!(block.compute_hash(), hash);
+    }
+
+    #[test]
+    fn legacy_headers_default_chain_id_to_empty() {
+        let header = BlockHeader::from_block(&Block::new(1, vec![], "parent".to_string()));
+        let mut serialized = serde_json::to_value(header).unwrap();
+        serialized.as_object_mut().unwrap().remove("chain_id");
+        let deserialized: BlockHeader = serde_json::from_value(serialized).unwrap();
+        assert!(deserialized.chain_id.is_empty());
+        assert_eq!(
+            deserialized.canonical_hash_preimage().len(),
+            BLOCK_HEADER_HASH_PREIMAGE_LEN_V5
+        );
     }
 }

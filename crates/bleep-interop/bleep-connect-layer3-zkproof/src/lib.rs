@@ -28,8 +28,6 @@ use bleep_connect_types::{
 };
 use bleep_crypto::pq_crypto::{DigitalSignature, PublicKey, SecretKey, SignatureScheme};
 
-const L3_PROOF_KEY_SEED: &[u8] = b"BLEEP-L3-PROOF-SEED-V1-UNIQUE-AND-STATIC";
-
 // ─────────────────────────────────────────────────────────────────────────────
 // PROOF CACHE
 // ─────────────────────────────────────────────────────────────────────────────
@@ -68,6 +66,10 @@ impl ProofCache {
     pub fn len(&self) -> usize {
         self.proofs.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.proofs.is_empty()
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -99,33 +101,19 @@ pub struct ProofGenerator {
 }
 
 impl ProofGenerator {
-    pub fn new() -> BleepConnectResult<Self> {
-        let (_public_key, signing_key) = SignatureScheme::keygen_from_seed(L3_PROOF_KEY_SEED)
-            .map_err(|e| {
-                BleepConnectError::InternalError(format!("Proof key generation failed: {e:?}"))
-            })?;
-        Ok(Self {
+    fn new_with_signing_key(signing_key: SecretKey) -> Self {
+        Self {
             cache: Arc::new(ProofCache::new(1_000)),
             signing_key,
-        })
-    }
-
-    pub fn new_with_signing_key(signing_key: SecretKey) -> BleepConnectResult<Self> {
-        Ok(Self {
-            cache: Arc::new(ProofCache::new(1_000)),
-            signing_key,
-        })
+        }
     }
 
     pub fn new_shared() -> BleepConnectResult<(ProofGenerator, ProofVerifier)> {
-        let (public_key, signing_key) = SignatureScheme::keygen_from_seed(L3_PROOF_KEY_SEED)
-            .map_err(|e| {
-                BleepConnectError::InternalError(format!(
-                    "Shared proof key generation failed: {e:?}"
-                ))
-            })?;
-        let generator = ProofGenerator::new_with_signing_key(signing_key)?;
-        let verifier = ProofVerifier::new_with_public_key(public_key)?;
+        let (public_key, signing_key) = SignatureScheme::keygen().map_err(|e| {
+            BleepConnectError::InternalError(format!("Shared proof key generation failed: {e:?}"))
+        })?;
+        let generator = ProofGenerator::new_with_signing_key(signing_key);
+        let verifier = ProofVerifier::new_with_public_key(public_key);
         Ok((generator, verifier))
     }
 
@@ -137,11 +125,12 @@ impl ProofGenerator {
             return Ok(cached);
         }
 
-        let mut public_inputs: Vec<Vec<u8>> = Vec::new();
-        public_inputs.push(input.intent_id.to_vec());
-        public_inputs.push(input.source_state_root.to_vec());
-        public_inputs.push(input.dest_tx_hash.to_vec());
-        public_inputs.push(input.dest_amount_delivered.to_le_bytes().to_vec());
+        let public_inputs = vec![
+            input.intent_id.to_vec(),
+            input.source_state_root.to_vec(),
+            input.dest_tx_hash.to_vec(),
+            input.dest_amount_delivered.to_le_bytes().to_vec(),
+        ];
 
         let mut transcript = Vec::new();
         transcript.extend_from_slice(&input.intent_id);
@@ -192,28 +181,8 @@ pub struct ProofVerifier {
 }
 
 impl ProofVerifier {
-    pub fn new() -> BleepConnectResult<Self> {
-        let (public_key, _signing_key) = SignatureScheme::keygen_from_seed(L3_PROOF_KEY_SEED)
-            .map_err(|e| {
-                BleepConnectError::InternalError(format!("Verifier key generation failed: {e:?}"))
-            })?;
-        Ok(Self { public_key })
-    }
-
-    pub fn new_with_public_key(public_key: PublicKey) -> BleepConnectResult<Self> {
-        Ok(Self { public_key })
-    }
-
-    pub fn new_shared() -> BleepConnectResult<(ProofGenerator, ProofVerifier)> {
-        let (public_key, signing_key) = SignatureScheme::keygen_from_seed(L3_PROOF_KEY_SEED)
-            .map_err(|e| {
-                BleepConnectError::InternalError(format!(
-                    "Shared proof key generation failed: {e:?}"
-                ))
-            })?;
-        let generator = ProofGenerator::new_with_signing_key(signing_key)?;
-        let verifier = ProofVerifier::new_with_public_key(public_key)?;
-        Ok((generator, verifier))
+    fn new_with_public_key(public_key: PublicKey) -> Self {
+        Self { public_key }
     }
 
     /// Verify a post-quantum transfer proof. Returns true if valid.
@@ -288,7 +257,7 @@ impl BatchAggregator {
 
         let proof_ids: Vec<[u8; 32]> = batch.iter().map(|p| p.proof_id).collect();
         let leaves: Vec<[u8; 32]> = proof_ids.clone();
-        let aggregated_root = merkle_root(&leaves);
+        let aggregated_root = merkle_root(&leaves)?;
 
         let mut batch_id_data = Vec::new();
         batch_id_data.extend_from_slice(b"L3-BATCH");
@@ -337,9 +306,10 @@ pub struct Layer3ZKProof {
 impl Layer3ZKProof {
     /// Create Layer3 with a post-quantum proof generator and verifier.
     pub fn new(commitment_chain: Arc<CommitmentChain>) -> BleepConnectResult<Self> {
+        let (generator, verifier) = ProofGenerator::new_shared()?;
         Ok(Self {
-            generator: Arc::new(ProofGenerator::new()?),
-            verifier: Arc::new(ProofVerifier::new()?),
+            generator: Arc::new(generator),
+            verifier: Arc::new(verifier),
             aggregator: Arc::new(BatchAggregator::new()),
             commitment_chain,
         })
@@ -431,7 +401,7 @@ mod tests {
     use super::*;
     use bleep_connect_commitment_chain::{CommitmentChain, Validator};
     use bleep_connect_crypto::ClassicalKeyPair;
-    use bleep_connect_types::{ChainId, ProofType};
+    use bleep_connect_types::ProofType;
     use tempfile::tempdir;
 
     fn make_chain() -> Arc<CommitmentChain> {
@@ -458,8 +428,7 @@ mod tests {
 
     #[test]
     fn test_pq_prove_verify() {
-        let gen = ProofGenerator::new().unwrap();
-        let verifier = ProofVerifier::new().unwrap();
+        let (gen, verifier) = ProofGenerator::new_shared().unwrap();
 
         let input = make_input(1);
         let proof = gen.generate_proof(&input).unwrap();
@@ -467,6 +436,10 @@ mod tests {
 
         let valid = verifier.verify(&proof).unwrap();
         assert!(valid, "Proof must verify");
+
+        let (unrelated_public_key, _) = SignatureScheme::keygen().unwrap();
+        let unrelated_verifier = ProofVerifier::new_with_public_key(unrelated_public_key);
+        assert!(!unrelated_verifier.verify(&proof).unwrap());
     }
 
     #[tokio::test]

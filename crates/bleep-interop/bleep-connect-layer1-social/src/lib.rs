@@ -60,7 +60,7 @@ pub struct RegisteredVoter {
     pub address: UniversalAddress,
     pub voter_type: VoterType,
     pub voting_power: u128,
-    pub public_key: [u8; 32],
+    pub public_key: Vec<u8>,
 }
 
 pub struct VoterRegistry {
@@ -148,7 +148,7 @@ impl ProposalStore {
         }
 
         // Prevent double-voting
-        let mut votes = self.votes.entry(id).or_insert_with(Vec::new);
+        let mut votes = self.votes.entry(id).or_default();
         if votes.iter().any(|v| v.voter == vote.voter) {
             return Err(BleepConnectError::InternalError("Already voted".into()));
         }
@@ -184,6 +184,12 @@ impl Default for ProposalStore {
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct ArbitrationEngine;
+
+impl Default for ArbitrationEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ArbitrationEngine {
     pub fn new() -> Self {
@@ -285,6 +291,12 @@ impl ArbitrationEngine {
 pub struct EmergencyController {
     is_paused: Arc<RwLock<bool>>,
     pause_reason: Arc<RwLock<Option<String>>>,
+}
+
+impl Default for EmergencyController {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EmergencyController {
@@ -528,6 +540,10 @@ impl Layer1Social {
         self.emergency.is_paused().await
     }
 
+    pub async fn pause(&self, reason: String) {
+        self.emergency.pause(reason).await;
+    }
+
     pub async fn resume(&self) {
         self.emergency.resume().await;
     }
@@ -544,7 +560,7 @@ fn now() -> u64 {
 mod tests {
     use super::*;
     use bleep_connect_commitment_chain::{CommitmentChain, Validator};
-    use bleep_connect_types::AssetId;
+    use bleep_connect_types::ChainId;
     use tempfile::tempdir;
 
     async fn make_layer1() -> (Layer1Social, Vec<(RegisteredVoter, ClassicalKeyPair)>) {

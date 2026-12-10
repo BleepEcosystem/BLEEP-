@@ -1,9 +1,9 @@
 //! Production post-quantum and classical cryptography for bleep-p2p.
 //!
 //! Algorithms used:
-//! - Key encapsulation : Kyber-768 (NIST PQC round 3 winner)
-//! - Signatures        : SPHINCS+-SHA2-128s (stateless hash-based, NIST PQC winner)
-//! - Classical signing : Ed25519 (for EVM / off-chain compatibility)
+//! - Key encapsulation : ML-KEM-1024
+//! - Signatures        : SPHINCS+-SHAKE-256f-simple (FIPS 205, security level 5)
+//! - Signatures        : SPHINCS+-SHAKE-256f-simple for all protocol authentication
 //! - Symmetric         : AES-256-GCM with random 12-byte nonce prepended
 //! - KDF               : HKDF-SHA256
 
@@ -11,17 +11,16 @@ use aes_gcm::{
     aead::{Aead, AeadCore, KeyInit, OsRng as AeadOsRng},
     Aes256Gcm, Key, Nonce,
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
-use pqcrypto_kyber::kyber768;
-use pqcrypto_sphincsplus::sphincssha2128ssimple as sphincs;
+use pqcrypto_mlkem::mlkem1024;
+use pqcrypto_sphincsplus::sphincsshake256fsimple as sphincs;
 use pqcrypto_traits::{
     kem::{Ciphertext as KemCiphertext, PublicKey as KemPk, SecretKey as KemSk, SharedSecret},
     sign::{PublicKey as SignPk, SecretKey as SignSk, SignedMessage},
 };
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{P2PError, P2PResult};
 
@@ -29,27 +28,41 @@ use crate::error::{P2PError, P2PResult};
 // KYBER KEY ENCAPSULATION
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Kyber-768 public key.
+/// ML-KEM-1024 public key.
 #[derive(Clone)]
 pub struct KyberPublicKey(pub Vec<u8>);
 
-/// Kyber-768 secret key.
-#[derive(Clone, ZeroizeOnDrop)]
-pub struct KyberSecretKey(#[zeroize(skip)] pub Vec<u8>);
+/// ML-KEM-1024 secret key. Contents are zeroized on drop. Not publicly readable.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct KyberSecretKey(Vec<u8>);
 
-/// A generated Kyber keypair.
+impl KyberSecretKey {
+    pub fn from_bytes(bytes: &[u8]) -> P2PResult<Self> {
+        let secret_key = mlkem1024::SecretKey::from_bytes(bytes)
+            .map_err(|e| P2PError::Crypto(format!("ML-KEM secret key parse: {e}")))?;
+        Ok(Self(secret_key.as_bytes().to_vec()))
+    }
+
+    pub(crate) fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// A generated ML-KEM-1024 keypair.
+#[derive(Clone)]
 pub struct KyberKeypair {
     pub public_key: KyberPublicKey,
-    pub secret_key: KyberSecretKey,
+    pub(crate) secret_key: KyberSecretKey,
 }
 
 impl KyberKeypair {
-    /// Generate a fresh Kyber-768 keypair.
+    /// Generate a fresh ML-KEM-1024 keypair.
     pub fn generate() -> Self {
-        let (pk, sk) = kyber768::keypair();
+        let (pk, sk) = mlkem1024::keypair();
         KyberKeypair {
             public_key: KyberPublicKey(pk.as_bytes().to_vec()),
-            secret_key: KyberSecretKey(sk.as_bytes().to_vec()),
+            secret_key: KyberSecretKey::from_bytes(sk.as_bytes())
+                .expect("ML-KEM keypair generator returns a valid secret key"),
         }
     }
 }
@@ -57,19 +70,19 @@ impl KyberKeypair {
 /// Encapsulate a shared secret to `recipient_pk`.
 /// Returns `(ciphertext_bytes, shared_secret_bytes)`.
 pub fn kyber_encapsulate(recipient_pk_bytes: &[u8]) -> P2PResult<(Vec<u8>, Vec<u8>)> {
-    let pk = kyber768::PublicKey::from_bytes(recipient_pk_bytes)
-        .map_err(|e| P2PError::Crypto(format!("Kyber pk parse: {e}")))?;
-    let (ss, ct) = kyber768::encapsulate(&pk);
+    let pk = mlkem1024::PublicKey::from_bytes(recipient_pk_bytes)
+        .map_err(|e| P2PError::Crypto(format!("ML-KEM public key parse: {e}")))?;
+    let (ss, ct) = mlkem1024::encapsulate(&pk);
     Ok((ct.as_bytes().to_vec(), ss.as_bytes().to_vec()))
 }
 
 /// Decapsulate to recover the shared secret.
 pub fn kyber_decapsulate(ciphertext_bytes: &[u8], sk_bytes: &[u8]) -> P2PResult<Vec<u8>> {
-    let ct = kyber768::Ciphertext::from_bytes(ciphertext_bytes)
-        .map_err(|e| P2PError::Crypto(format!("Kyber ct parse: {e}")))?;
-    let sk = kyber768::SecretKey::from_bytes(sk_bytes)
-        .map_err(|e| P2PError::Crypto(format!("Kyber sk parse: {e}")))?;
-    let ss = kyber768::decapsulate(&ct, &sk);
+    let ct = mlkem1024::Ciphertext::from_bytes(ciphertext_bytes)
+        .map_err(|e| P2PError::Crypto(format!("ML-KEM ciphertext parse: {e}")))?;
+    let sk = mlkem1024::SecretKey::from_bytes(sk_bytes)
+        .map_err(|e| P2PError::Crypto(format!("ML-KEM secret key parse: {e}")))?;
+    let ss = mlkem1024::decapsulate(&ct, &sk);
     Ok(ss.as_bytes().to_vec())
 }
 
@@ -77,17 +90,30 @@ pub fn kyber_decapsulate(ciphertext_bytes: &[u8], sk_bytes: &[u8]) -> P2PResult<
 // SPHINCS+ SIGNATURES
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// SPHINCS+-SHA2-128s public key.
+/// SPHINCS+-SHAKE-256f-simple public key.
 #[derive(Clone, Debug)]
 pub struct SphincsPublicKey(pub Vec<u8>);
 
-/// SPHINCS+-SHA2-128s secret key.
-#[derive(Clone, ZeroizeOnDrop)]
-pub struct SphincsSecretKey(#[zeroize(skip)] pub Vec<u8>);
+/// SPHINCS+-SHAKE-256f-simple secret key. Contents are zeroized on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SphincsSecretKey(Vec<u8>);
 
+impl SphincsSecretKey {
+    pub fn from_bytes(bytes: &[u8]) -> P2PResult<Self> {
+        let secret_key = sphincs::SecretKey::from_bytes(bytes)
+            .map_err(|e| P2PError::Crypto(format!("SPHINCS+ sk parse: {e}")))?;
+        Ok(Self(secret_key.as_bytes().to_vec()))
+    }
+
+    pub(crate) fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[derive(Clone)]
 pub struct SphincsKeypair {
     pub public_key: SphincsPublicKey,
-    pub secret_key: SphincsSecretKey,
+    pub(crate) secret_key: SphincsSecretKey,
 }
 
 impl SphincsKeypair {
@@ -95,8 +121,17 @@ impl SphincsKeypair {
         let (pk, sk) = sphincs::keypair();
         SphincsKeypair {
             public_key: SphincsPublicKey(pk.as_bytes().to_vec()),
-            secret_key: SphincsSecretKey(sk.as_bytes().to_vec()),
+            secret_key: SphincsSecretKey::from_bytes(sk.as_bytes())
+                .expect("SPHINCS+ keypair generator returns a valid secret key"),
         }
+    }
+
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        sphincs_sign(message, self.secret_key.expose()).expect("SPHINCS+ signing failed")
+    }
+
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        self.public_key.0.clone()
     }
 }
 
@@ -124,62 +159,13 @@ pub fn sphincs_verify(message: &[u8], signature_bytes: &[u8], pk_bytes: &[u8]) -
         .map_err(|_| P2PError::AuthenticationFailed)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ED25519 CLASSICAL SIGNATURES
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Ed25519 keypair for classical (EVM-compatible) signing.
-pub struct Ed25519Keypair {
-    signing_key: SigningKey,
-    pub verifying_key: VerifyingKey,
-}
-
-impl Ed25519Keypair {
-    pub fn generate() -> Self {
-        let mut rng = rand::thread_rng();
-        let signing_key = SigningKey::generate(&mut rng);
-        let verifying_key = signing_key.verifying_key();
-        Ed25519Keypair {
-            signing_key,
-            verifying_key,
-        }
-    }
-
-    pub fn from_bytes(secret_bytes: &[u8; 32]) -> P2PResult<Self> {
-        let signing_key = SigningKey::from_bytes(secret_bytes);
-        let verifying_key = signing_key.verifying_key();
-        Ok(Ed25519Keypair {
-            signing_key,
-            verifying_key,
-        })
-    }
-
-    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
-        self.signing_key.sign(message).to_bytes().to_vec()
-    }
-
-    pub fn public_key_bytes(&self) -> Vec<u8> {
-        self.verifying_key.to_bytes().to_vec()
-    }
-}
-
-/// Verify an Ed25519 signature.
-pub fn ed25519_verify(
+/// Verify a SPHINCS+ signature.
+pub fn sphincs_verify_message(
     message: &[u8],
     signature_bytes: &[u8],
     public_key_bytes: &[u8],
 ) -> P2PResult<()> {
-    let vk_bytes: &[u8; 32] = public_key_bytes
-        .try_into()
-        .map_err(|_| P2PError::Crypto("Ed25519 pk must be 32 bytes".into()))?;
-    let vk = VerifyingKey::from_bytes(vk_bytes)
-        .map_err(|e| P2PError::Crypto(format!("Ed25519 pk parse: {e}")))?;
-    let sig_bytes: &[u8; 64] = signature_bytes
-        .try_into()
-        .map_err(|_| P2PError::Crypto("Ed25519 sig must be 64 bytes".into()))?;
-    let sig = Signature::from_bytes(sig_bytes);
-    vk.verify(message, &sig)
-        .map_err(|_| P2PError::AuthenticationFailed)
+    sphincs_verify(message, signature_bytes, public_key_bytes)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -226,16 +212,15 @@ pub fn aes_gcm_decrypt(key: &[u8; 32], nonce_and_ciphertext: &[u8]) -> P2PResult
 // SESSION KEY MATERIAL
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A Kyber-derived session key shared between two peers.
-#[derive(Clone, ZeroizeOnDrop)]
+/// An ML-KEM-derived session key shared between two peers.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SessionKey {
-    #[zeroize(skip)]
     pub key_material: [u8; 32],
     pub peer_id_bytes: Vec<u8>,
 }
 
 impl SessionKey {
-    /// Derive a session key from a Kyber shared secret and a peer-specific salt.
+    /// Derive a session key from an ML-KEM shared secret and a peer-specific salt.
     pub fn from_shared_secret(shared_secret: &[u8], peer_id_bytes: &[u8]) -> Self {
         let key_material = derive_key(shared_secret, peer_id_bytes, b"bleep-p2p-session-v1");
         SessionKey {
@@ -257,35 +242,31 @@ impl SessionKey {
 // PROOF OF IDENTITY (ZK-lite Schnorr-like commitment)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A non-interactive proof-of-identity built on Ed25519 + SHA-256 Fiat-Shamir.
+/// A non-interactive proof-of-identity built on SPHINCS+ + SHA-256 Fiat-Shamir.
 ///
 /// The prover demonstrates knowledge of the signing key for `public_key` by:
 /// 1. Generating a random commitment `R = r·G`.
 /// 2. Computing challenge `c = SHA-256(R ‖ public_key ‖ context)`.
-/// 3. Computing response `s = r + c·sk` (mod ℓ, handled by ed25519-dalek internally
-///    via signing a deterministic message).
-///
-/// In practice we use Ed25519's deterministic signing of a challenge-derived message,
-/// which is cryptographically equivalent and simpler to implement correctly.
+/// 3. Signing the challenge with the node's SPHINCS+ secret key.
 pub struct ProofOfIdentity {
     /// The challenge that was signed.
     pub challenge: Vec<u8>,
-    /// The Ed25519 signature over the challenge.
+    /// The SPHINCS+ signature over the challenge.
     pub signature: Vec<u8>,
-    /// The signer's Ed25519 public key.
+    /// The signer's SPHINCS+ public key.
     pub public_key: Vec<u8>,
 }
 
 impl ProofOfIdentity {
     /// Create a proof of identity for `context` (e.g., `b"bleep-p2p-handshake"` ‖ peer_nonce).
-    pub fn create(keypair: &Ed25519Keypair, context: &[u8]) -> Self {
+    pub fn create(keypair: &SphincsKeypair, context: &[u8]) -> Self {
         // Challenge = SHA-256(public_key ‖ context ‖ random_nonce)
         let mut rng_bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut rng_bytes);
         let mut hasher = Sha256::new();
-        hasher.update(&keypair.public_key_bytes());
+        hasher.update(keypair.public_key_bytes());
         hasher.update(context);
-        hasher.update(&rng_bytes);
+        hasher.update(rng_bytes);
         let challenge = hasher.finalize().to_vec();
 
         let signature = keypair.sign(&challenge);
@@ -298,17 +279,17 @@ impl ProofOfIdentity {
 
     /// Verify the proof.
     pub fn verify(&self) -> P2PResult<()> {
-        ed25519_verify(&self.challenge, &self.signature, &self.public_key)
+        sphincs_verify(&self.challenge, &self.signature, &self.public_key)
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HYBRID IDENTITY — Ed25519 + SPHINCS+
+// NODE IDENTITY — SPHINCS+ + KYBER
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A complete node identity that holds both classical and post-quantum keys.
 pub struct NodeIdentity {
-    pub ed_keypair: Ed25519Keypair,
+    pub identity_keypair: SphincsKeypair,
     pub sphincs_keypair: SphincsKeypair,
     pub kyber_keypair: KyberKeypair,
 }
@@ -316,25 +297,25 @@ pub struct NodeIdentity {
 impl NodeIdentity {
     pub fn generate() -> Self {
         NodeIdentity {
-            ed_keypair: Ed25519Keypair::generate(),
+            identity_keypair: SphincsKeypair::generate(),
             sphincs_keypair: SphincsKeypair::generate(),
             kyber_keypair: KyberKeypair::generate(),
         }
     }
 
-    /// Derive the NodeId from the Ed25519 public key.
+    /// Derive the NodeId from the SPHINCS+ public key.
     pub fn node_id(&self) -> crate::types::NodeId {
-        crate::types::NodeId::from_bytes(&self.ed_keypair.public_key_bytes())
+        crate::types::NodeId::from_bytes(&self.identity_keypair.public_key_bytes())
     }
 
-    /// Sign message with Ed25519 (fast, small signature — used for gossip).
-    pub fn sign_ed(&self, message: &[u8]) -> Vec<u8> {
-        self.ed_keypair.sign(message)
+    /// Sign message with SPHINCS+ for quantum-safe gossip authentication.
+    pub fn sign_identity(&self, message: &[u8]) -> Vec<u8> {
+        self.identity_keypair.sign(message)
     }
 
     /// Sign message with SPHINCS+ (quantum-safe — used for identity proofs).
     pub fn sign_sphincs(&self, message: &[u8]) -> P2PResult<Vec<u8>> {
-        sphincs_sign(message, &self.sphincs_keypair.secret_key.0)
+        sphincs_sign(message, self.sphincs_keypair.secret_key.expose())
     }
 }
 
@@ -346,41 +327,33 @@ mod tests {
     fn test_kyber_encap_decap_roundtrip() {
         let kp = KyberKeypair::generate();
         let (ct, ss1) = kyber_encapsulate(&kp.public_key.0).unwrap();
-        let ss2 = kyber_decapsulate(&ct, &kp.secret_key.0).unwrap();
+        let ss2 = kyber_decapsulate(&ct, kp.secret_key.expose()).unwrap();
         assert_eq!(ss1, ss2, "Shared secrets must match");
-        assert_eq!(ss1.len(), 32, "Kyber-768 shared secret is 32 bytes");
+        assert_eq!(ss1.len(), 32, "ML-KEM-1024 shared secret is 32 bytes");
     }
 
     #[test]
     fn test_sphincs_sign_verify() {
         let kp = SphincsKeypair::generate();
         let msg = b"bleep identity proof test";
-        let sig = sphincs_sign(msg, &kp.secret_key.0).unwrap();
+        let sig = sphincs_sign(msg, kp.secret_key.expose()).unwrap();
         sphincs_verify(msg, &sig, &kp.public_key.0).unwrap();
     }
 
     #[test]
     fn test_sphincs_verify_wrong_message_fails() {
         let kp = SphincsKeypair::generate();
-        let sig = sphincs_sign(b"correct", &kp.secret_key.0).unwrap();
+        let sig = sphincs_sign(b"correct", kp.secret_key.expose()).unwrap();
         assert!(sphincs_verify(b"wrong", &sig, &kp.public_key.0).is_err());
     }
 
     #[test]
-    fn test_ed25519_sign_verify() {
-        let kp = Ed25519Keypair::generate();
-        let msg = b"test message";
-        let sig = kp.sign(msg);
-        ed25519_verify(msg, &sig, &kp.public_key_bytes()).unwrap();
-    }
-
-    #[test]
-    fn test_ed25519_verify_wrong_sig_fails() {
-        let kp = Ed25519Keypair::generate();
+    fn test_sphincs_verify_wrong_sig_fails() {
+        let kp = SphincsKeypair::generate();
         let msg = b"test message";
         let mut sig = kp.sign(msg);
         sig[0] ^= 0xff;
-        assert!(ed25519_verify(msg, &sig, &kp.public_key_bytes()).is_err());
+        assert!(sphincs_verify(msg, &sig, &kp.public_key_bytes()).is_err());
     }
 
     #[test]
@@ -413,7 +386,7 @@ mod tests {
 
     #[test]
     fn test_proof_of_identity() {
-        let kp = Ed25519Keypair::generate();
+        let kp = SphincsKeypair::generate();
         let proof = ProofOfIdentity::create(&kp, b"bleep-p2p-handshake-context");
         proof.verify().unwrap();
     }
@@ -422,7 +395,7 @@ mod tests {
     fn test_node_identity_node_id_is_deterministic() {
         let id = NodeIdentity::generate();
         let n1 = id.node_id();
-        let n2 = crate::types::NodeId::from_bytes(&id.ed_keypair.public_key_bytes());
+        let n2 = crate::types::NodeId::from_bytes(&id.identity_keypair.public_key_bytes());
         assert_eq!(n1.0, n2.0);
     }
 }

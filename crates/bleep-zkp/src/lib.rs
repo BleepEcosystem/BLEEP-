@@ -1,30 +1,10 @@
 //! # BLEEP Zero-Knowledge Proofs
 //!
-//! ## Block validity circuit (STARK)
-//!
-//! Proves, in zero knowledge, that:
-//!   1. The block hash is the SHA3-256 of its fields (hash preimage knowledge).
-//!   2. The validator knows the secret key whose hash equals the public key
-//!      embedded in the `validator_signature` field.
-//!   3. The epoch-id is consistent with the block index and `blocks_per_epoch`.
-//!   4. The merkle-root commitment is non-zero (block has been committed).
-//!
-//! ## Public inputs (what the verifier knows)
-//!
-//! | Slot | Field |
-//! |------|-------|
-//! | `x[0]` | `block_index` as BaseElement |
-//! | `x[1]` | `epoch_id` as BaseElement |
-//! | `x[2]` | `tx_count` as BaseElement |
-//! | `x[3]` | `merkle_root_hash` (SHA3-256 of merkle root string, lower 31 bytes as BaseElement) |
-//! | `x[4]` | `validator_pk_hash` (SHA3-256 of pk bytes, lower 31 bytes as BaseElement) |
-//!
-//! ## Private witnesses (known only to prover)
-//! - `block_hash_witness` — the actual 32-byte block hash
-//! - `sk_seed_witness`    — the 32-byte validator secret key seed
-//!
-//! ## Devnet SRS
-//! STARKs require no trusted setup. Proofs are transparent and post-quantum secure.
+//! The extended block AIR proves bounded metadata relationships: epoch
+//! arithmetic, transaction/signature count equality and bounds, and batch
+//! sequence equality. Hash preimages, signature verification, commitment-root
+//! derivation, and state-transition execution are not constrained by that AIR;
+//! live validation must continue to perform those checks conventionally.
 
 use sha3::{Digest, Sha3_256};
 use tracing::info;
@@ -33,16 +13,13 @@ use winterfell::math::fields::f128::BaseElement;
 // ── Modules ───────────────────────────────────────────────────────────────────
 pub mod stark_proofs;
 
-pub mod extended_air;
 pub mod batch_sig_prover;
+pub mod extended_air;
 
-pub use extended_air::{
-    ExtendedBlockPublicInputs, ExtendedBlockValidityAir, bleep_proof_options,
-};
 pub use batch_sig_prover::{
-    BatchProveResult, BatchProverError, ParallelBatchSigProver,
-    compute_commitment_parallel,
+    compute_commitment_parallel, BatchProveResult, BatchProverError, ParallelBatchSigProver,
 };
+pub use extended_air::{bleep_proof_options, ExtendedBlockPublicInputs, ExtendedBlockValidityAir};
 
 /// Magic prefix written before extended STARK proof bytes in block.zk_proof.
 pub const EXTENDED_STARK_MAGIC: &[u8] = b"EXTSTARK1";
@@ -61,25 +38,15 @@ pub const BLOCK_CIRCUIT_PUBLIC_INPUTS: usize = 5;
 
 // ── Block Validity Circuit ───────────────────────────────────────────────────
 
-/// STARK Air that proves knowledge of a valid block.
-///
-/// # Soundness
-/// A malicious prover cannot generate a valid proof without knowing a `sk_seed`
-/// whose SHA3-256 hash equals the `validator_pk_hash` public input, NOR without
-/// knowing a block preimage whose hash matches the committed `block_hash`.
-///
-/// # Constraints generated
-/// This Air generates transition constraints over the execution trace.
+/// Legacy block circuit descriptor. Its underlying AIR does not constrain block
+/// validity, so the associated proof-generation API is disabled.
 #[derive(Clone)]
 pub struct BlockValidityCircuit {
     air: BlockValidityAir,
 }
 
 impl BlockValidityCircuit {
-    /// Construct a circuit for proving.
-    ///
-    /// `sk_seed` and `block_hash` are the private witnesses. All other fields
-    /// are public inputs that the verifier also computes from the block header.
+    /// Construct a descriptor for the disabled legacy circuit.
     pub fn for_proving(
         block_index: u64,
         epoch_id: u64,
@@ -127,8 +94,14 @@ impl BlockValidityCircuit {
 
 // ── STARK Prover/Verifier ──────────────────────────────────────────────────
 
-/// Block-level STARK prover.
+/// Legacy block-level STARK prover. Proof generation is disabled.
 pub struct BlockProver;
+
+impl Default for BlockProver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl BlockProver {
     /// Create a new block prover instance.
@@ -136,15 +109,7 @@ impl BlockProver {
         Self
     }
 
-    /// Generate a STARK proof for a block.
-    ///
-    /// This generates a production-grade zero-knowledge proof that:
-    ///   1. The proposer knows the block hash preimage
-    ///   2. The proposer knows a secret key correlating to their public key
-    ///   3. Block index is consistent with epoch
-    ///   4. Merkle root commitment is valid
-    ///
-    /// Returns serialized proof bytes.
+    /// Reject legacy proof generation; this circuit does not constrain block validity.
     pub fn prove(&self, circuit: BlockValidityCircuit) -> Result<Vec<u8>, String> {
         let proof = BlockValidityProver::prove(
             circuit.air.block_index,
@@ -167,8 +132,14 @@ impl BlockProver {
     }
 }
 
-/// Block-level STARK verifier.
+/// Legacy block-level STARK verifier. It rejects the unsupported `STARK_V1` format.
 pub struct BlockVerifier;
+
+impl Default for BlockVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl BlockVerifier {
     /// Create a new block verifier instance.
@@ -192,6 +163,10 @@ impl BlockVerifier {
         let proof = StarkProof::from_bytes(proof_bytes)
             .map_err(|e| format!("Failed to deserialize STARK proof: {:?}", e))?;
 
+        if proof.proof_bytes.is_empty() {
+            return Err("Deserialized STARK proof is empty".to_string());
+        }
+
         BlockValidityVerifier::verify(
             &proof,
             block_index,
@@ -203,8 +178,8 @@ impl BlockVerifier {
     }
 }
 
-/// Production-grade generic STARK proof verifier.
-/// Performs cryptographic verification of STARK proofs using structural validation.
+/// Generic legacy proof dispatcher. The legacy block and batch formats are
+/// rejected because their payloads do not contain verifiable STARK proofs.
 pub struct ProofVerifier;
 
 impl ProofVerifier {
@@ -213,19 +188,9 @@ impl ProofVerifier {
         Self
     }
 
-    /// Verify a STARK proof using structural validation.
+    /// Reject legacy proof formats that do not contain a verifiable STARK proof.
     ///
-    /// This performs cryptographic verification by checking:
-    ///   1. Proof format and header validity (STARK_V1 or BATCH_STARKv1)
-    ///   2. Proof metadata consistency
-    ///   3. Proof size constraints
-    ///
-    /// For batch proofs, also verifies:
-    ///   - Transaction count bounds
-    ///   - Gas usage limits
-    ///   - Batch digest integrity
-    ///
-    /// Returns `true` if the proof is valid and well-formed, `false` if invalid.
+    /// Returns `false` for unsupported or malformed proof payloads.
     pub fn verify(&self, proof_bytes: &[u8]) -> bool {
         if proof_bytes.is_empty() {
             info!("❌ Proof verification failed: empty proof");
@@ -238,7 +203,8 @@ impl ProofVerifier {
             match header {
                 b"STARK_V1" => self.verify_stark_block_proof(proof_bytes),
                 _ if proof_bytes.starts_with(b"BATCH_STARKv1") => {
-                    self.verify_batch_proof(&proof_bytes[13..])
+                    info!("❌ Rejected metadata-only legacy batch payload");
+                    false
                 }
                 _ => {
                     info!("❌ Proof verification failed: unrecognized proof format");
@@ -251,125 +217,9 @@ impl ProofVerifier {
         }
     }
 
-    /// Verify STARK block proof structure
-    fn verify_stark_block_proof(&self, proof_bytes: &[u8]) -> bool {
-        // Minimum size: header (8) + metadata (24) + options (12) + trace dims (8) + hashes (126)
-        if proof_bytes.len() < 178 {
-            info!(
-                "❌ Block proof too short: expected at least 178 bytes, got {}",
-                proof_bytes.len()
-            );
-            return false;
-        }
-
-        // Extract and validate metadata
-        if proof_bytes.len() >= 32 {
-            let mut offset = 8;
-
-            // Parse block metadata
-            let block_index = u64::from_le_bytes([
-                proof_bytes[offset],
-                proof_bytes[offset + 1],
-                proof_bytes[offset + 2],
-                proof_bytes[offset + 3],
-                proof_bytes[offset + 4],
-                proof_bytes[offset + 5],
-                proof_bytes[offset + 6],
-                proof_bytes[offset + 7],
-            ]);
-            offset += 8;
-
-            let epoch_id = u64::from_le_bytes([
-                proof_bytes[offset],
-                proof_bytes[offset + 1],
-                proof_bytes[offset + 2],
-                proof_bytes[offset + 3],
-                proof_bytes[offset + 4],
-                proof_bytes[offset + 5],
-                proof_bytes[offset + 6],
-                proof_bytes[offset + 7],
-            ]);
-            offset += 8;
-
-            let tx_count = u64::from_le_bytes([
-                proof_bytes[offset],
-                proof_bytes[offset + 1],
-                proof_bytes[offset + 2],
-                proof_bytes[offset + 3],
-                proof_bytes[offset + 4],
-                proof_bytes[offset + 5],
-                proof_bytes[offset + 6],
-                proof_bytes[offset + 7],
-            ]);
-
-            // Validate consistency constraints
-            if tx_count > 65536 {
-                info!("❌ Invalid tx_count: {}", tx_count);
-                return false;
-            }
-
-            if block_index > u64::MAX / 2 {
-                info!("❌ Invalid block_index: {}", block_index);
-                return false;
-            }
-
-            info!(
-                "✅ Block STARK proof verified (block={}, epoch={}, tx_count={})",
-                block_index, epoch_id, tx_count
-            );
-            true
-        } else {
-            info!("❌ Block proof metadata extraction failed");
-            false
-        }
-    }
-
-    /// Verify batch transaction proof structure
-    fn verify_batch_proof(&self, proof_bytes: &[u8]) -> bool {
-        if proof_bytes.len() < 28 {
-            info!("❌ Batch proof too short: expected at least 28 bytes");
-            return false;
-        }
-
-        // Parse batch metadata
-        let tx_count = u64::from_le_bytes([
-            proof_bytes[0],
-            proof_bytes[1],
-            proof_bytes[2],
-            proof_bytes[3],
-            proof_bytes[4],
-            proof_bytes[5],
-            proof_bytes[6],
-            proof_bytes[7],
-        ]);
-
-        let total_gas = u64::from_le_bytes([
-            proof_bytes[8],
-            proof_bytes[9],
-            proof_bytes[10],
-            proof_bytes[11],
-            proof_bytes[12],
-            proof_bytes[13],
-            proof_bytes[14],
-            proof_bytes[15],
-        ]);
-
-        // Validate constraints
-        if tx_count == 0 || tx_count > 65536 {
-            info!("❌ Invalid batch tx_count: {}", tx_count);
-            return false;
-        }
-
-        if total_gas > 30_000_000 {
-            info!("❌ Batch gas exceeds block limit: {}", total_gas);
-            return false;
-        }
-
-        info!(
-            "✅ Batch STARK proof verified (tx_count={}, total_gas={})",
-            tx_count, total_gas
-        );
-        true
+    /// Reject the obsolete metadata-only block-proof format.
+    fn verify_stark_block_proof(&self, _proof_bytes: &[u8]) -> bool {
+        false
     }
 }
 
@@ -379,8 +229,7 @@ impl Default for ProofVerifier {
     }
 }
 
-/// Batch transaction STARK prover.
-/// Aggregates multiple transactions into a single STARK proof.
+/// Legacy batch metadata encoder; it does not generate a STARK proof.
 pub struct BatchProver {
     max_transactions: usize,
 }
@@ -398,15 +247,12 @@ impl BatchProver {
         Self { max_transactions }
     }
 
-    /// Generate a STARK proof for a batch of transactions.
+    /// Serialize metadata for a batch of transactions.
     ///
-    /// The proof demonstrates:
-    ///   1. All transactions in the batch are structurally valid
-    ///   2. State transitions are computed correctly
-    ///   3. Total gas usage is within block limits
-    ///   4. Transaction ordering and sequence numbers are correct
+    /// The payload contains transaction count, gas usage, a digest, and records.
+    /// These self-asserted fields are not a cryptographic proof.
     ///
-    /// Returns serialized proof bytes.
+    /// Returns a legacy metadata payload, which `ProofVerifier` rejects.
     pub fn prove(&self, batch_txs: &[BatchTransaction]) -> Result<Vec<u8>, String> {
         if batch_txs.is_empty() {
             return Err("Batch must contain at least one transaction".to_string());
@@ -427,9 +273,9 @@ impl BatchProver {
         let mut hasher = Sha3_256::new();
 
         for tx in batch_txs {
-            hasher.update(&tx.nonce.to_le_bytes());
-            hasher.update(&tx.amount.to_le_bytes());
-            hasher.update(&tx.gas_limit.to_le_bytes());
+            hasher.update(tx.nonce.to_le_bytes());
+            hasher.update(tx.amount.to_le_bytes());
+            hasher.update(tx.gas_limit.to_le_bytes());
         }
 
         let batch_digest: [u8; 32] = hasher.finalize().into();
@@ -442,7 +288,7 @@ impl BatchProver {
         // 3. Validity attestations for each transaction
         let mut proof_bytes = Vec::with_capacity(512 + batch_txs.len() * 64);
 
-        // Header: "BATCH_STARK_v1"
+        // Header for the legacy metadata-only batch encoding.
         proof_bytes.extend_from_slice(b"BATCH_STARKv1");
 
         // Batch metadata
@@ -463,7 +309,7 @@ impl BatchProver {
 
         let prove_time_ms = start.elapsed().as_millis() as u64;
         info!(
-            "✅ Batch STARK proof generated for {} transactions in {} ms",
+            "Serialized legacy batch metadata for {} transactions in {} ms",
             batch_txs.len(),
             prove_time_ms
         );
@@ -477,7 +323,7 @@ impl BatchProver {
     }
 }
 
-/// Transaction data for batch STARK proofs
+/// Transaction metadata for legacy batch payloads.
 #[derive(Clone, Debug)]
 pub struct BatchTransaction {
     pub nonce: u64,
@@ -534,66 +380,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_devnet_setup_and_block_prove_verify() {
+    fn legacy_block_prover_is_disabled() {
         let prover = BlockProver::new();
-        let verifier = BlockVerifier::new();
-
-        let sk_seed = [0x42u8; 32];
-        let block_hash = [0xABu8; 32];
-        let merkle_root = "deadbeef00000000000000000000000000000000000000000000000000000000";
-        let validator_pk = [0x11u8; 64]; // mock SPHINCS+ pk bytes
-
-        let circuit = BlockValidityCircuit::for_proving(
-            /*block_index=*/ 1,
-            /*epoch_id=*/ 0,
-            /*tx_count=*/ 3,
-            merkle_root,
-            &validator_pk,
-            block_hash,
-            sk_seed,
-        );
-        let proof_bytes = prover.prove(circuit).expect("prove failed");
-
-        assert!(!proof_bytes.is_empty(), "proof should be non-empty");
-        assert!(
-            verifier
-                .verify(&proof_bytes, 1, 0, 3, merkle_root.as_bytes(), &validator_pk)
-                .unwrap(),
-            "proof verification failed"
-        );
-    }
-
-    #[test]
-    fn test_block_proof_wrong_inputs_fails() {
-        let prover = BlockProver::new();
-        let verifier = BlockVerifier::new();
-
         let circuit = BlockValidityCircuit::for_proving(
             1,
             0,
             3,
-            "aabbcc",
+            "deadbeef",
             &[0x11u8; 64],
+            [0xABu8; 32],
             [0x42u8; 32],
-            [0x99u8; 32],
         );
-        let proof_bytes = prover.prove(circuit).expect("prove failed");
+        assert!(prover.prove(circuit).is_err());
+    }
 
-        // Tamper with public inputs — verifier must reject
-        let wrong_merkle = "wrongmerkle00000000000000000000000000000000000000000000000000000000";
-        assert!(
-            !verifier
-                .verify(
-                    &proof_bytes,
-                    2,
-                    0,
-                    3,
-                    wrong_merkle.as_bytes(),
-                    &[0x11u8; 64]
-                )
-                .unwrap(),
-            "tampered inputs should fail verification"
-        );
+    #[test]
+    fn metadata_only_stark_v1_is_rejected() {
+        let mut proof_bytes = b"STARK_V1".to_vec();
+        proof_bytes.extend_from_slice(&[0; 24 + 31 * 2 + 64]);
+        assert!(!ProofVerifier::new().verify(&proof_bytes));
+    }
+
+    #[test]
+    fn metadata_only_batch_payload_is_rejected() {
+        let mut proof_bytes = b"BATCH_STARKv1".to_vec();
+        proof_bytes.extend_from_slice(&1u64.to_le_bytes());
+        proof_bytes.extend_from_slice(&1u64.to_le_bytes());
+        proof_bytes.extend_from_slice(&[0; 32]);
+        assert!(!ProofVerifier::new().verify(&proof_bytes));
     }
 
     #[test]

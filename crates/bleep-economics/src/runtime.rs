@@ -72,6 +72,13 @@ impl BleepEconomicsRuntime {
         runtime
     }
 
+    pub fn initialize_genesis_supply(&mut self, initial_supply: u128) -> Result<(), RuntimeError> {
+        self.state
+            .tokenomics
+            .initialize_genesis_supply(initial_supply)?;
+        Ok(())
+    }
+
     pub fn register_validator(
         &mut self,
         validator_id: Vec<u8>,
@@ -121,7 +128,9 @@ impl BleepEconomicsRuntime {
             })?;
 
         for update in &input.oracle_updates {
-            let _ = self.state.oracle_bridge.submit_price_update(update.clone());
+            self.state
+                .oracle_bridge
+                .submit_price_update(update.clone())?;
         }
 
         let ts = std::time::SystemTime::now()

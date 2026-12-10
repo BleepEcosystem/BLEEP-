@@ -10,13 +10,17 @@
 //
 // Total: 32 comprehensive integration tests
 
+mod incident_detector {
+    pub use bleep_consensus::incident_detector::*;
+}
+
 #[cfg(test)]
 mod phase3_self_healing_tests {
-    use crate::incident_detector::{
-        DetectionParams, IncidentDetector, IncidentEvidence, IncidentType,
+    use bleep_consensus::incident_detector::{DetectionParams, IncidentDetector, IncidentType};
+    use bleep_consensus::recovery_controller::{
+        ProtocolParams, RecoveryController, RecoveryPreconditions,
     };
-    use crate::recovery_controller::{ProtocolParams, RecoveryController, RecoveryPreconditions};
-    use crate::self_healing_orchestrator::{
+    use bleep_consensus::self_healing_orchestrator::{
         OrchestratorState, RecoveryStrategy, SelfHealingOrchestrator,
     };
 
@@ -37,7 +41,7 @@ mod phase3_self_healing_tests {
         assert_eq!(incidents[0].incident_type, IncidentType::FinalityDelay);
         assert_eq!(
             incidents[0].severity,
-            crate::incident_detector::IncidentSeverity::Critical
+            bleep_consensus::incident_detector::IncidentSeverity::Critical
         );
     }
 
@@ -96,7 +100,7 @@ mod phase3_self_healing_tests {
         let cycle = orchestrator.execute_cycle(8).unwrap();
 
         // Should detect multiple incidents
-        assert!(cycle.incidents_detected.len() > 0);
+        assert!(!cycle.incidents_detected.is_empty());
     }
 
     #[test]
@@ -124,8 +128,8 @@ mod phase3_self_healing_tests {
         let cycle = orchestrator.execute_cycle(8).unwrap();
 
         // Should attempt recovery
-        assert!(cycle.incidents_detected.len() > 0);
-        assert!(cycle.recovery_actions.len() > 0);
+        assert!(!cycle.incidents_detected.is_empty());
+        assert!(!cycle.recovery_actions.is_empty());
     }
 
     #[test]
@@ -153,17 +157,17 @@ mod phase3_self_healing_tests {
         orchestrator.observe_finality(1, 1, 1); // No new finality
         let cycle2 = orchestrator.execute_cycle(6).unwrap();
         assert_eq!(cycle2.state_after, OrchestratorState::Critical);
-        assert!(cycle2.incidents_detected.len() > 0);
+        assert!(!cycle2.incidents_detected.is_empty());
 
         // Recovery should execute automatically
-        assert!(cycle2.recovery_actions.len() > 0);
+        assert!(!cycle2.recovery_actions.is_empty());
 
         // Simulate recovery success (timeout, recovery works)
         orchestrator.observe_finality(10, 6, 6);
-        let cycle3 = orchestrator.execute_cycle(7).unwrap();
+        let _cycle3 = orchestrator.execute_cycle(7).unwrap();
 
         // Should transition back toward healthy (or at least not worse)
-        assert!(orchestrator.get_validators().len() >= 1);
+        assert!(!orchestrator.get_validators().is_empty());
     }
 
     #[test]
@@ -189,7 +193,7 @@ mod phase3_self_healing_tests {
             if epoch > 1 {
                 // After first detection, should continue detecting
                 assert!(
-                    cycle.incidents_detected.len() > 0 || orchestrator.get_health_score() < 100
+                    !cycle.incidents_detected.is_empty() || orchestrator.get_health_score() < 100
                 );
             }
         }
@@ -437,8 +441,7 @@ mod phase3_self_healing_tests {
 
         // Take snapshot and modify params
         recovery.take_snapshot(1, vec![1, 2, 3]).unwrap();
-        let original_threshold = recovery.get_params().finality_delay_threshold;
-        recovery.current_params.finality_delay_threshold = 100;
+        recovery.get_params_mut().finality_delay_threshold = 100;
 
         // Create rollback incident
         let incident = crate::incident_detector::IncidentReport {
@@ -572,13 +575,13 @@ mod phase3_self_healing_tests {
             incident_hash: vec![1],
         };
 
-        recovery.last_recovery_epoch = 0;
+        recovery.set_last_recovery_epoch(0);
         let _ = recovery.execute_recovery(&incident1, 5);
 
         let log1_len = recovery.get_recovery_log().len();
 
         // Second incident
-        recovery.last_recovery_epoch = 5;
+        recovery.set_last_recovery_epoch(5);
         let incident2 = crate::incident_detector::IncidentReport {
             incident_id: vec![2],
             incident_type: crate::incident_detector::IncidentType::ValidatorDowntime,
@@ -631,7 +634,7 @@ mod phase3_self_healing_tests {
         );
 
         // With safety_over_liveness=true, should stall rather than diverge
-        assert!(orchestrator.strategy.safety_over_liveness);
+        assert!(orchestrator.get_strategy().safety_over_liveness);
     }
 
     #[test]
@@ -654,7 +657,7 @@ mod phase3_self_healing_tests {
         );
 
         // Should enforce minimum validators
-        assert!(recovery.get_validators().len() >= 1);
+        assert!(!recovery.get_validators().is_empty());
     }
 
     #[test]
@@ -670,7 +673,7 @@ mod phase3_self_healing_tests {
         );
 
         recovery.take_snapshot(1, vec![1, 2, 3]).unwrap();
-        recovery.last_recovery_epoch = 10;
+        recovery.set_last_recovery_epoch(10);
 
         let incident = crate::incident_detector::IncidentReport {
             incident_id: vec![1],
@@ -719,10 +722,10 @@ mod phase3_self_healing_tests {
         let cycle = orchestrator.execute_cycle(8).unwrap();
 
         // Should execute recovery (safety action)
-        assert!(cycle.incidents_detected.len() > 0);
+        assert!(!cycle.incidents_detected.is_empty());
 
         // Chain should still have validators (liveness)
-        assert!(orchestrator.get_validators().len() > 0);
+        assert!(!orchestrator.get_validators().is_empty());
     }
 
     // ============================================================================
@@ -924,10 +927,10 @@ mod phase3_self_healing_tests {
         let final_cycle = orchestrator.execute_cycle(8).unwrap();
 
         // Chain should be functional (have validators, not diverged)
-        assert!(orchestrator.get_validators().len() > 0);
+        assert!(!orchestrator.get_validators().is_empty());
         assert!(orchestrator.get_validators().len() <= 4);
 
         // Health score should improve
-        assert!(final_cycle.health_score >= 0);
+        assert!(final_cycle.health_score <= 100);
     }
 }

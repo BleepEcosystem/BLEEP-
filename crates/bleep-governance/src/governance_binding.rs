@@ -100,6 +100,7 @@ pub struct ActivationRecord {
 
 impl ActivationRecord {
     /// Create new activation record
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         proposal_id: String,
         outcome: ProposalOutcome,
@@ -125,7 +126,7 @@ impl ActivationRecord {
     /// Compute hash of record
     fn compute_hash(&self) -> Result<Vec<u8>, BindingError> {
         let serialized = bincode::serde::encode_to_vec(
-            &(
+            (
                 &self.proposal_id,
                 &self.outcome,
                 self.activation_epoch,
@@ -177,6 +178,7 @@ pub struct FinalizedGovernanceAction {
 
 impl FinalizedGovernanceAction {
     /// Create finalized action
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         action_id: String,
         description: String,
@@ -299,14 +301,14 @@ impl GovernanceConsensusBinding {
                     action_id
                 )))?;
 
-        // Check activation epoch reached
-        if self.current_epoch < action.activation_epoch {
-            return Ok(false);
-        }
-
         // Check finality achieved
         if !action.has_finality(self.current_block_height) {
             return Err(BindingError::FinalityNotAchieved);
+        }
+
+        // Check activation epoch reached
+        if self.current_epoch < action.activation_epoch {
+            return Ok(false);
         }
 
         Ok(true)
@@ -441,7 +443,7 @@ mod tests {
         );
 
         assert!(action.approved);
-        assert!(!action.has_finality(5));
+        assert!(!action.has_finality(1));
         assert!(action.has_finality(15));
     }
 

@@ -414,10 +414,9 @@ impl DeterministicInferenceEngine {
         }
 
         // Set default rounding if not provided
-        if !self.rounding_configs.contains_key(&model_key) {
-            self.rounding_configs
-                .insert(model_key, OutputRoundingConfig::precise(6));
-        }
+        self.rounding_configs
+            .entry(model_key)
+            .or_insert_with(|| OutputRoundingConfig::precise(6));
 
         Ok(())
     }
@@ -634,7 +633,7 @@ mod tests {
         let result2 = config.round(&output).unwrap();
 
         assert_eq!(result1, result2);
-        assert_eq!(result1[0].round(), 1.23 * 100.0); // 2 decimal places
+        assert_eq!(result1[0], 1.23); // 2 decimal places
     }
 
     #[test]

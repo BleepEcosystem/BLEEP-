@@ -2,7 +2,9 @@
 
 **Protocol Version 5 · Pre-Testnet**
 
-BLEEP is a post-quantum Layer 1 blockchain. Security is not a feature — it is the protocol's foundational design constraint. All Critical and High findings from the Sprint 9 internal security audit have been resolved. An independent third-party audit is in progress as part of Phase 6.
+BLEEP is a post-quantum Layer 1 blockchain. Security is a core design constraint. The Sprint 9 internal engineering audit recorded 14 findings: 12 resolved and 2 acknowledged.
+
+An internal engineering audit of the six core crates (49,677 lines) was completed. An independent third-party security audit has not been performed. No external party has attested to the security of this software.
 
 ---
 
@@ -10,7 +12,7 @@ BLEEP is a post-quantum Layer 1 blockchain. Security is not a feature — it is 
 
 | Version | Supported | Notes |
 |---|---|---|
-| Protocol v5 (current) | ✅ Active | Pre-testnet; all audit findings resolved |
+| Protocol v5 (current) | ✅ Active | Pre-testnet; 12 internal audit findings resolved, 2 acknowledged |
 | Protocol v4 and below | ❌ Superseded | Upgrade to v5 |
 
 ---
@@ -23,7 +25,8 @@ If you have discovered a security vulnerability in any part of the BLEEP codebas
 - **Email:** security@bleepecosystem.com
 - **Subject line:** `[SECURITY] Brief description`
 - **Preferred language:** English
-- **PGP/GPG Key:** Publishing before public testnet launch — check [bleepecosystem.com/security](https://www.bleepecosystem.com/security)
+- **Security contact metadata:** [`/.well-known/security.txt`](.well-known/security.txt)
+- **PGP/GPG Key:** No public key is currently available. Use the private email address above and do not include highly sensitive details until an encryption key is published.
 
 **Do not** open a public GitHub issue for security vulnerabilities. Do not disclose details publicly until a fix has been confirmed and released.
 
@@ -107,12 +110,11 @@ For researchers evaluating the protocol, the following documents are relevant:
 
 | Document | Location | Contents |
 |---|---|---|
-| Internal security audit report | [`docs/SECURITY_AUDIT_SPRINT9.md`](docs/SECURITY_AUDIT_SPRINT9.md) | Sprint 9 findings, severity classifications, mitigations |
 | Threat model | [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) | Trust boundary map, 11 threat categories, per-crate audit priorities |
 | Chaos testing runbook | [`docs/CHAOS_TESTING.md`](docs/CHAOS_TESTING.md) | Adversarial test scenarios and results |
 | Cryptographic model | [`WHITEPAPER.md`](WHITEPAPER.md) Section 6 | Algorithm selection rationale, PQ boundary definition |
 
-### Sprint 9 Audit Summary
+The internal Sprint 9 engineering audit recorded the following findings:
 
 | Severity | Count | Resolved | Acknowledged |
 |---|---|---|---|
@@ -121,16 +123,15 @@ For researchers evaluating the protocol, the following documents are relevant:
 | Medium | 4 | ✅ 3 | 1 (SA-M4: EIP-1559 design property) |
 | Low | 3 | ✅ 3 | 0 |
 | Informational | 2 | ✅ 1 | 1 (SA-I2: NTP drift — mainnet gate) |
-
-An independent third-party audit of `bleep-crypto`, `bleep-consensus`, `bleep-state`, and `bleep-interop` is in progress (Phase 6). Results will be published on GitHub upon completion.
+| **Total** | **14** | **12** | **2** |
 
 ### Post-Quantum Cryptographic Guarantees
 
 BLEEP's security model assumes a quantum polynomial-time (QPT) adversary equipped with Shor's algorithm. The protocol maintains 256-bit post-quantum security on all sensitive paths:
 
-- **SPHINCS+-SHAKE-256f-simple** (FIPS 205, SL5) — transaction signing, block signing, P2P authentication
-- **Kyber-1024 / ML-KEM-1024** (FIPS 203, SL5) — key encapsulation, validator binding, onion routing
-- **Winterfell STARK** (FRI-based, hash security) — block validity proofs, cross-chain bridge proofs
+- **SPHINCS+-SHAKE-256f-simple** (legacy/round-3 API; FIPS 205 conformance not claimed) — transaction signing, block signing, finality certificate signatures, P2P authentication
+- **Kyber-1024** (legacy Kyber API; not FIPS 203 ML-KEM) — key encapsulation, validator binding, onion routing
+- **Winterfell STARK** (FRI-based, hash security) — bounded block-metadata constraints; does not prove transaction validity or state-transition execution
 
 No classical public-key primitive (RSA, ECDSA, x25519, BLS) is present on any cryptographically sensitive path. No trusted setup ceremony is required for any proof system.
 

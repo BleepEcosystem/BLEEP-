@@ -5,11 +5,14 @@ pub mod consensus;
 pub mod engine;
 pub mod epoch;
 pub mod finality;
+pub mod incident_detector;
 pub mod networking;
 pub mod orchestrator;
 pub mod pbft_engine;
 pub mod pos_engine;
 pub mod pow_engine;
+pub mod recovery_controller;
+pub mod self_healing_orchestrator;
 pub mod slashing_engine;
 pub mod validator_identity;
 
@@ -17,7 +20,10 @@ pub use blockchain_state::BlockchainState;
 pub use consensus::{BLEEPAdaptiveConsensus, ConsensusMode, Validator};
 pub use engine::{ConsensusEngine, ConsensusError};
 pub use epoch::{ConsensusMode as EpochConsensusMode, EpochConfig, EpochState};
-pub use finality::{FinalityProof, FinalizityManager, FinalizyCertificate, ValidatorSignature};
+pub use finality::{
+    FinalityHeader, FinalityManager, FinalityProof, FinalizityManager, FinalizyCertificate,
+    ValidatorSignature,
+};
 pub use networking::NetworkingModule;
 pub use orchestrator::ConsensusOrchestrator;
 pub use slashing_engine::{SlashingEngine, SlashingEvent, SlashingEvidence, SlashingPenalty};
@@ -29,7 +35,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub fn run_consensus_engine() -> Result<(), Box<dyn std::error::Error>> {
-    let config = EpochConfig::new(100, 0, 2)
+    let config = EpochConfig::new(100, 0, bleep_core::block::CURRENT_PROTOCOL_VERSION)
         .map_err(|e| format!("Consensus epoch configuration failed: {}", e))?;
 
     let mut engines: HashMap<EpochConsensusMode, Arc<dyn ConsensusEngine>> = HashMap::new();
@@ -47,13 +53,17 @@ pub fn run_consensus_engine() -> Result<(), Box<dyn std::error::Error>> {
         "Consensus orchestrator initialized in mode: {}",
         mode.as_str()
     );
+    log::warn!(
+        "Consensus orchestrator configuration is initialized only; no distributed vote or quorum-finality loop is running"
+    );
     Ok(())
 }
 
 pub use block_producer::{
-    start_block_producer, BlockProducer, FinalizedBlock, ProducerConfig, BLOCK_INTERVAL_MS,
-    MAX_TXS_PER_BLOCK,
+    ensure_live_finality_mode_supported, start_block_producer, BlockProducer, FinalizedBlock,
+    ProducerConfig, BLOCK_INTERVAL_MS, MAX_TXS_PER_BLOCK,
 };
+pub use pbft_engine::{LivePbftFinality, PbftMessage, PbftPhase, PBFT_MESSAGE_TYPE};
 
 pub mod gossip_bridge;
 pub use gossip_bridge::{decode_finalized_block, encode_finalized_block, GossipBridge};

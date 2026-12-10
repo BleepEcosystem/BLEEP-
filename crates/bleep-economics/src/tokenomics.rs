@@ -1,3 +1,4 @@
+use bleep_core::protocol_invariants::MAX_TOKEN_SUPPLY;
 /// CANONICAL TOKENOMICS ENGINE
 ///
 /// This module enforces hard-coded, invariant-protected rules for token supply,
@@ -13,7 +14,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Maximum possible supply: 200 million BLEEP (IMMUTABLE — cannot be changed by governance)
-pub const MAX_SUPPLY: u128 = 200_000_000 * 10u128.pow(8); // 8 decimals = 20_000_000_000_000_000 µBLEEP
+pub const MAX_SUPPLY: u128 = MAX_TOKEN_SUPPLY;
 
 /// Initial supply at genesis (before any distribution unlocks)
 pub const GENESIS_SUPPLY: u128 = 0;
@@ -250,6 +251,12 @@ impl EmissionSchedule {
     }
 }
 
+impl Default for EmissionSchedule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Burn configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurnConfig {
@@ -257,6 +264,12 @@ pub struct BurnConfig {
     pub fee_burn_percentage_bps: u16, // basis points
     /// Slashing multiplier (1x = 100%)
     pub slashing_burn_multiplier: u8,
+}
+
+impl Default for BurnConfig {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BurnConfig {
@@ -321,6 +334,29 @@ impl CanonicalTokenomicsEngine {
         engine
     }
 
+    /// Set the initial circulating allocation before any epoch has run.
+    pub fn initialize_genesis_supply(
+        &mut self,
+        initial_supply: u128,
+    ) -> Result<(), TokenomicsError> {
+        if self.supply_state.epoch != 0
+            || self.supply_state.total_minted != GENESIS_SUPPLY
+            || self.supply_state.total_burned != 0
+        {
+            return Err(TokenomicsError::InvalidSupplyState(
+                "genesis supply can only be initialized before any mint or burn".into(),
+            ));
+        }
+        if initial_supply > MAX_SUPPLY {
+            return Err(TokenomicsError::SupplyCapExceeded);
+        }
+
+        self.supply_state.circulating_supply = initial_supply;
+        self.supply_state.total_minted = initial_supply;
+        self.supply_state.state_hash = self.supply_state.compute_hash();
+        self.supply_state.verify()
+    }
+
     /// Record emission for an epoch
     pub fn record_emission(
         &mut self,
@@ -353,6 +389,10 @@ impl CanonicalTokenomicsEngine {
             )));
         }
 
+        if amount > MAX_SUPPLY.saturating_sub(self.supply_state.total_minted) {
+            return Err(TokenomicsError::SupplyCapExceeded);
+        }
+
         // Record emission
         let key = (epoch, emission_type);
         let current = self.emission_records.get(&key).unwrap_or(&0);
@@ -362,10 +402,7 @@ impl CanonicalTokenomicsEngine {
         self.supply_state.total_minted = self.supply_state.total_minted.saturating_add(amount);
         self.supply_state.circulating_supply =
             self.supply_state.circulating_supply.saturating_add(amount);
-
-        if self.supply_state.circulating_supply > MAX_SUPPLY {
-            return Err(TokenomicsError::SupplyCapExceeded);
-        }
+        self.supply_state.state_hash = self.supply_state.compute_hash();
 
         Ok(())
     }
@@ -381,6 +418,12 @@ impl CanonicalTokenomicsEngine {
             return Err(TokenomicsError::BurnTooSmall);
         }
 
+        if amount > self.supply_state.circulating_supply {
+            return Err(TokenomicsError::InvalidSupplyState(
+                "burn amount exceeds circulating supply".to_string(),
+            ));
+        }
+
         // Record burn
         let key = (epoch, burn_type);
         let current = self.burn_records.get(&key).unwrap_or(&0);
@@ -390,6 +433,7 @@ impl CanonicalTokenomicsEngine {
         self.supply_state.total_burned = self.supply_state.total_burned.saturating_add(amount);
         self.supply_state.circulating_supply =
             self.supply_state.circulating_supply.saturating_sub(amount);
+        self.supply_state.state_hash = self.supply_state.compute_hash();
 
         Ok(())
     }
@@ -474,6 +518,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_initialize_genesis_supply_updates_hash_and_minted_total() {
+        let mut engine = CanonicalTokenomicsEngine::genesis();
+        let initial_supply = 25_000_000 * 100_000_000;
+
+        engine.initialize_genesis_supply(initial_supply).unwrap();
+
+        assert_eq!(engine.supply_state.circulating_supply, initial_supply);
+        assert_eq!(engine.supply_state.total_minted, initial_supply);
+        assert_eq!(engine.supply_state.total_burned, 0);
+        assert!(engine.supply_state.verify().is_ok());
+    }
+
+    #[test]
+    fn test_initialize_genesis_supply_rejects_supply_over_cap() {
+        let mut engine = CanonicalTokenomicsEngine::genesis();
+
+        assert_eq!(
+            engine.initialize_genesis_supply(MAX_SUPPLY + 1),
+            Err(TokenomicsError::SupplyCapExceeded)
+        );
+    }
+
+    #[test]
+    fn test_initialize_genesis_supply_cannot_be_repeated() {
+        let mut engine = CanonicalTokenomicsEngine::genesis();
+        engine.initialize_genesis_supply(1).unwrap();
+
+        assert!(matches!(
+            engine.initialize_genesis_supply(2),
+            Err(TokenomicsError::InvalidSupplyState(_))
+        ));
+    }
+
+    #[test]
     fn test_supply_state_verification() {
         let mut state = SupplyState {
             circulating_supply: 1000,
@@ -550,7 +628,7 @@ mod tests {
         let hash = match engine.finalize_epoch(0) {
             Ok(hash) => hash,
             Err(e) => {
-                error!("Failed to finalize epoch: {:?}", e);
+                tracing::error!("Failed to finalize epoch: {:?}", e);
                 return;
             }
         };
