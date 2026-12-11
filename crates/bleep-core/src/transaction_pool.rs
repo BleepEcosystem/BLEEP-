@@ -13,9 +13,9 @@ const SPHINCS_SIG_LEN: usize = 49_856;
 
 // ── TransactionPool ───────────────────────────────────────────────────────────
 
-/// FIFO transaction pool with SPHINCS+ signature verification on admission.
+/// Transaction pool with SPHINCS+ signature verification on admission.
 pub struct TransactionPool {
-    /// Ordered queue of validated, pending transactions.
+    /// Validated pending transactions in admission order.
     pool: Mutex<VecDeque<ZKTransaction>>,
     /// SHA-256 hashes of all transactions ever seen (prevents replay).
     seen_hashes: Mutex<HashSet<[u8; 32]>>,
@@ -214,7 +214,10 @@ impl TransactionPool {
     /// Peek at up to `limit` transactions for block production.
     pub async fn peek_for_block(&self, limit: usize) -> Vec<ZKTransaction> {
         let pool = self.pool.lock().await;
-        pool.iter().take(limit).cloned().collect()
+        let mut transactions: Vec<_> = pool.iter().cloned().collect();
+        transactions.sort_by(|a, b| a.nonce.cmp(&b.nonce).then_with(|| a.sender.cmp(&b.sender)));
+        transactions.truncate(limit);
+        transactions
     }
 }
 
@@ -421,5 +424,43 @@ mod tests {
         }
         assert_eq!(pool.peek_for_block(2).await.len(), 2);
         assert_eq!(pool.pool_size().await, 3);
+    }
+
+    #[tokio::test]
+    async fn test_peek_for_block_orders_nonces_before_admission_order() {
+        let pool = TransactionPool::new(100);
+        let (pk, sk) = generate_tx_keypair();
+        let sender = bleep_crypto::derive_account_address(&pk);
+
+        for nonce in [2, 0, 1] {
+            let receiver = format!("receiver-{nonce}");
+            let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
+            let amount = 1;
+            let timestamp = 1_700_200_010 + nonce;
+            let payload = tx_payload(&chain_id, &sender, &receiver, amount, timestamp, nonce);
+            let signature = sign_tx_payload(&payload, &sk).expect("sign");
+            let mut authorization = Vec::with_capacity(pk.len() + signature.len());
+            authorization.extend_from_slice(&pk);
+            authorization.extend_from_slice(&signature);
+
+            assert!(
+                pool.add_transaction(ZKTransaction {
+                    chain_id,
+                    sender: sender.clone(),
+                    receiver,
+                    amount,
+                    timestamp,
+                    nonce,
+                    signature: authorization,
+                })
+                .await
+            );
+        }
+
+        let transactions = pool.peek_for_block(3).await;
+        assert_eq!(
+            transactions.iter().map(|tx| tx.nonce).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
     }
 }

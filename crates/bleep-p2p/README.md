@@ -66,7 +66,7 @@ Maintains the active peer set with AI-derived peer quality scores based on laten
 
 ### `GossipProtocol` — Plumtree
 
-Epidemic broadcast protocol for propagating blocks, transactions, and governance messages with O(log n) bandwidth overhead and fanout of 8. Lazy-push fallback prevents message loss during network stress. All gossiped messages are SPHINCS+-signed; unsigned messages are dropped.
+Epidemic broadcast protocol for propagating blocks, transactions, and governance messages with O(log n) bandwidth overhead and fanout of 8. Consensus control messages and blocks are queued ahead of bulk transaction gossip to protect finality under load. Lazy-push fallback prevents message loss during network stress. All gossiped messages are SPHINCS+-signed; unsigned messages are dropped.
 
 ### `OnionRouter`
 
@@ -97,7 +97,7 @@ Transport-layer framing and authentication:
 | `quantum_mode` | `true` | Use PQC for all sessions (always enabled in production) |
 | `anti_replay_cache_slots` | `65,536` | LRU nonce cache size |
 
-All P2P frame bodies have a fixed 2 MiB maximum (`MAX_FRAME_BYTES`), enforced before deserialization. This is a protocol limit, not a configurable `P2PNodeConfig` field.
+P2P frame bodies default to a 2 MiB maximum (`MAX_FRAME_BYTES`), enforced before deserialization. For an isolated dev/test network only, `BLEEP_P2P_MAX_FRAME_BYTES` can raise the limit up to 16 MiB. Configure the same limit on every node; larger limits increase the memory available to each inbound frame and should not be enabled on public networks. The node also caps dev/test blocks at 64 transactions so proposals remain within the frame ceiling.
 
 The node binary also reads these environment variables:
 
@@ -105,6 +105,7 @@ The node binary also reads these environment variables:
 |---|---|---|
 | `BLEEP_P2P_LISTEN_ADDR` | `0.0.0.0:7700` | TCP listen address |
 | `BLEEP_P2P_SEEDS` | empty | Comma-separated `host:port` addresses for authenticated outbound bootstrap dialing |
+| `BLEEP_P2P_MAX_FRAME_BYTES` | `2097152` | Optional frame-body limit in bytes; raising it is allowed only with `BLEEP_NETWORK_MODE=dev` or `test`, up to `16777216` |
 
 For example, start a node that listens publicly and dials two known peers:
 

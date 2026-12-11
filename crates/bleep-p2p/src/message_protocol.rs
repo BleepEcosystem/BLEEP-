@@ -32,6 +32,8 @@ use crate::types::{unix_now, MessageType, NodeId, SecureMessage};
 
 /// Maximum encoded P2P frame body, excluding the 4-byte prefix; checked before allocation.
 pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Hard ceiling for explicit private-network frame-size overrides.
+pub const MAX_CONFIGURABLE_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Anti-replay timestamp tolerance (seconds).
 const REPLAY_WINDOW_SECS: u64 = 30;
 /// Maximum number of live nonces retained for replay protection.
@@ -131,6 +133,7 @@ pub struct MessageProtocol {
     /// Inbound message channel — consumers subscribe to this.
     inbound_tx: mpsc::Sender<(NodeId, SecureMessage, Vec<u8>)>,
     peer_manager: Arc<PeerManager>,
+    max_frame_bytes: usize,
 }
 
 impl MessageProtocol {
@@ -140,6 +143,28 @@ impl MessageProtocol {
         local_kyber: KyberKeypair,
         peer_manager: Arc<PeerManager>,
     ) -> (Arc<Self>, mpsc::Receiver<(NodeId, SecureMessage, Vec<u8>)>) {
+        Self::new_with_max_frame_bytes(
+            local_identity,
+            local_sphincs,
+            local_kyber,
+            peer_manager,
+            MAX_FRAME_BYTES,
+        )
+        .expect("default P2P frame limit is valid")
+    }
+
+    pub fn new_with_max_frame_bytes(
+        local_identity: SphincsKeypair,
+        local_sphincs: SphincsKeypair,
+        local_kyber: KyberKeypair,
+        peer_manager: Arc<PeerManager>,
+        max_frame_bytes: usize,
+    ) -> P2PResult<(Arc<Self>, mpsc::Receiver<(NodeId, SecureMessage, Vec<u8>)>)> {
+        if !(MAX_FRAME_BYTES..=MAX_CONFIGURABLE_FRAME_BYTES).contains(&max_frame_bytes) {
+            return Err(P2PError::Serialization(format!(
+                "P2P max frame size must be between {MAX_FRAME_BYTES} and {MAX_CONFIGURABLE_FRAME_BYTES} bytes"
+            )));
+        }
         let local_id = NodeId::from_bytes(&local_identity.public_key_bytes());
         let (tx, rx) = mpsc::channel(4096);
         let proto = Arc::new(MessageProtocol {
@@ -152,8 +177,9 @@ impl MessageProtocol {
             nonce_cache: Arc::new(Mutex::new(NonceCache::new())),
             inbound_tx: tx,
             peer_manager,
+            max_frame_bytes,
         });
-        (proto, rx)
+        Ok((proto, rx))
     }
 
     pub fn set_advertised_addr(&self, addr: SocketAddr) {
@@ -237,10 +263,10 @@ impl MessageProtocol {
         }
     }
 
-    fn encode_wire(frame: &WireFrame) -> P2PResult<Bytes> {
+    fn encode_wire(&self, frame: &WireFrame) -> P2PResult<Bytes> {
         let encoded = bincode::serde::encode_to_vec(frame, bincode::config::standard())
             .map_err(|e| P2PError::Serialization(e.to_string()))?;
-        if encoded.len() > MAX_FRAME_BYTES {
+        if encoded.len() > self.max_frame_bytes {
             return Err(P2PError::Serialization(format!(
                 "Frame too large: {} bytes",
                 encoded.len()
@@ -252,14 +278,21 @@ impl MessageProtocol {
         Ok(buf.freeze())
     }
 
-    async fn decode_wire(stream: &mut TcpStream) -> P2PResult<WireFrame> {
-        let payload = Self::read_frame_payload(stream).await?;
+    async fn decode_wire(&self, stream: &mut TcpStream) -> P2PResult<WireFrame> {
+        let payload = Self::read_frame_payload_with_limit(stream, self.max_frame_bytes).await?;
         bincode::serde::decode_from_slice::<WireFrame, _>(&payload, bincode::config::standard())
             .map(|(v, _)| v)
             .map_err(|e| P2PError::Serialization(e.to_string()))
     }
 
     async fn read_frame_payload(stream: &mut TcpStream) -> P2PResult<Vec<u8>> {
+        Self::read_frame_payload_with_limit(stream, MAX_FRAME_BYTES).await
+    }
+
+    async fn read_frame_payload_with_limit(
+        stream: &mut TcpStream,
+        max_frame_bytes: usize,
+    ) -> P2PResult<Vec<u8>> {
         let mut len_buf = [0u8; 4];
         timeout(READ_TIMEOUT, stream.read_exact(&mut len_buf))
             .await
@@ -268,7 +301,7 @@ impl MessageProtocol {
             })?
             .map_err(P2PError::Io)?;
         let frame_len = u32::from_be_bytes(len_buf) as usize;
-        if frame_len > MAX_FRAME_BYTES {
+        if frame_len > max_frame_bytes {
             return Err(P2PError::Serialization(format!(
                 "Frame too large: {frame_len} bytes"
             )));
@@ -283,8 +316,8 @@ impl MessageProtocol {
         Ok(payload)
     }
 
-    async fn write_wire(stream: &mut TcpStream, frame: &WireFrame) -> P2PResult<()> {
-        let bytes = Self::encode_wire(frame)?;
+    async fn write_wire(&self, stream: &mut TcpStream, frame: &WireFrame) -> P2PResult<()> {
+        let bytes = self.encode_wire(frame)?;
         stream.write_all(&bytes).await.map_err(P2PError::Io)?;
         stream.flush().await.map_err(P2PError::Io)?;
         Ok(())
@@ -308,8 +341,9 @@ impl MessageProtocol {
                 addr: addr.to_string(),
             })?
             .map_err(P2PError::Io)?;
-        Self::write_wire(&mut stream, &WireFrame::Handshake(self.local_handshake())).await?;
-        let remote = match Self::decode_wire(&mut stream).await? {
+        self.write_wire(&mut stream, &WireFrame::Handshake(self.local_handshake()))
+            .await?;
+        let remote = match self.decode_wire(&mut stream).await? {
             WireFrame::Handshake(hello) => hello,
             _ => return Err(P2PError::AuthenticationFailed),
         };
@@ -327,7 +361,7 @@ impl MessageProtocol {
                 .await?;
         }
         let ciphertext = self.initiate_session(&remote.node_id, &remote.kyber_pubkey)?;
-        Self::write_wire(
+        self.write_wire(
             &mut stream,
             &WireFrame::SessionInit {
                 peer_id: self.local_id.clone(),
@@ -335,7 +369,7 @@ impl MessageProtocol {
             },
         )
         .await?;
-        match Self::decode_wire(&mut stream).await? {
+        match self.decode_wire(&mut stream).await? {
             WireFrame::SessionAck { peer_id } if peer_id == remote.node_id => Ok(peer_id),
             _ => Err(P2PError::AuthenticationFailed),
         }
@@ -442,7 +476,7 @@ impl MessageProtocol {
 
     /// Open a TCP connection to `peer_addr` and send `msg`.
     pub async fn send_message(&self, peer_addr: SocketAddr, msg: &SecureMessage) -> P2PResult<()> {
-        let frame = Self::encode_wire(&WireFrame::Message(msg.clone()))?;
+        let frame = self.encode_wire(&WireFrame::Message(msg.clone()))?;
         let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(peer_addr))
             .await
             .map_err(|_| P2PError::ConnectionTimeout {
@@ -526,7 +560,7 @@ impl MessageProtocol {
     }
 
     async fn handle_incoming(&self, mut stream: TcpStream, peer_addr: SocketAddr) -> P2PResult<()> {
-        let msg = match Self::decode_wire(&mut stream).await? {
+        let msg = match self.decode_wire(&mut stream).await? {
             WireFrame::Message(msg) => msg,
             WireFrame::Handshake(hello) => {
                 Self::verify_hello(&hello)?;
@@ -552,9 +586,9 @@ impl MessageProtocol {
                         )
                         .await?;
                 }
-                Self::write_wire(&mut stream, &WireFrame::Handshake(self.local_handshake()))
+                self.write_wire(&mut stream, &WireFrame::Handshake(self.local_handshake()))
                     .await?;
-                let (peer_id, ciphertext) = match Self::decode_wire(&mut stream).await? {
+                let (peer_id, ciphertext) = match self.decode_wire(&mut stream).await? {
                     WireFrame::SessionInit {
                         peer_id,
                         ciphertext,
@@ -562,7 +596,7 @@ impl MessageProtocol {
                     _ => return Err(P2PError::AuthenticationFailed),
                 };
                 self.accept_session(&peer_id, &ciphertext)?;
-                Self::write_wire(
+                self.write_wire(
                     &mut stream,
                     &WireFrame::SessionAck {
                         peer_id: self.local_id.clone(),
@@ -737,6 +771,47 @@ mod tests {
         .await
         .expect("oversized frame should be rejected without waiting for its body");
         assert!(matches!(result, Err(P2PError::Serialization(_))));
+        sender.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_frame_limit_applies_to_encoding_and_decoding() {
+        let identity = SphincsKeypair::generate();
+        let kyber = KyberKeypair::generate();
+        let local_id = NodeId::from_bytes(&identity.public_key_bytes());
+        let (peer_manager, _) = PeerManager::new(local_id, PeerManagerConfig::default());
+        let (proto, _) = MessageProtocol::new_with_max_frame_bytes(
+            identity,
+            SphincsKeypair::generate(),
+            kyber,
+            peer_manager,
+            MAX_CONFIGURABLE_FRAME_BYTES,
+        )
+        .unwrap();
+        let msg = SecureMessage {
+            version: 1,
+            sender_id: NodeId::random(),
+            message_type: MessageType::Block,
+            payload: vec![7u8; MAX_FRAME_BYTES + 1],
+            signature: vec![],
+            hop_count: 0,
+            nonce: [0u8; 16],
+            timestamp: unix_now(),
+        };
+        let frame = proto.encode_wire(&WireFrame::Message(msg.clone())).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(&frame).await.unwrap();
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+
+        match proto.decode_wire(&mut stream).await.unwrap() {
+            WireFrame::Message(decoded) => assert_eq!(decoded.payload, msg.payload),
+            _ => panic!("expected message frame"),
+        }
         sender.await.unwrap();
     }
 
