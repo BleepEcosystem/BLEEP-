@@ -20,6 +20,7 @@
 //! }
 //! ```
 
+use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -28,13 +29,57 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::ai_security::PeerScoring;
-use crate::error::P2PResult;
+use crate::error::{P2PError, P2PResult};
 use crate::gossip_protocol::GossipProtocol;
-use crate::message_protocol::MessageProtocol;
+use crate::message_protocol::{MessageProtocol, MAX_CONFIGURABLE_FRAME_BYTES, MAX_FRAME_BYTES};
 use crate::onion_routing::OnionRouter;
 use crate::peer_manager::{PeerEvent, PeerManager, PeerManagerConfig};
 use crate::quantum_crypto::NodeIdentity;
 use crate::types::{MessageType, NodeId, PeerInfo, SecureMessage};
+
+fn resolve_max_frame_bytes(value: Option<&str>, network_mode: &str) -> Result<usize, String> {
+    let Some(value) = value else {
+        return Ok(MAX_FRAME_BYTES);
+    };
+    let max_frame_bytes = value
+        .parse::<usize>()
+        .map_err(|error| format!("invalid BLEEP_P2P_MAX_FRAME_BYTES value: {error}"))?;
+    if !(MAX_FRAME_BYTES..=MAX_CONFIGURABLE_FRAME_BYTES).contains(&max_frame_bytes) {
+        return Err(format!(
+            "BLEEP_P2P_MAX_FRAME_BYTES must be between {MAX_FRAME_BYTES} and {MAX_CONFIGURABLE_FRAME_BYTES} bytes"
+        ));
+    }
+    if max_frame_bytes > MAX_FRAME_BYTES && !matches!(network_mode, "dev" | "development" | "test")
+    {
+        return Err(
+            "raising BLEEP_P2P_MAX_FRAME_BYTES is only permitted in dev or test network mode"
+                .to_string(),
+        );
+    }
+    Ok(max_frame_bytes)
+}
+
+fn max_frame_bytes_from_env() -> P2PResult<usize> {
+    let value = match env::var("BLEEP_P2P_MAX_FRAME_BYTES") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => {
+            return Err(P2PError::Serialization(format!(
+                "could not read BLEEP_P2P_MAX_FRAME_BYTES: {error}"
+            )))
+        }
+    };
+    let network_mode = match env::var("BLEEP_NETWORK_MODE") {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => String::new(),
+        Err(error) => {
+            return Err(P2PError::Serialization(format!(
+                "could not read BLEEP_NETWORK_MODE: {error}"
+            )))
+        }
+    };
+    resolve_max_frame_bytes(value.as_deref(), &network_mode).map_err(P2PError::Serialization)
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // NODE CONFIG
@@ -113,6 +158,8 @@ impl P2PNode {
     /// Construct and start the node.  Returns the node and a handle to all
     /// background tasks that the caller should await / abort on shutdown.
     pub async fn start(config: P2PNodeConfig) -> P2PResult<(Arc<Self>, NodeHandle)> {
+        let max_frame_bytes = max_frame_bytes_from_env()?;
+
         // Generate node identity
         let identity = Arc::new(NodeIdentity::generate());
         let node_id = identity.node_id();
@@ -123,12 +170,13 @@ impl P2PNode {
         let (peer_manager, mut event_rx) =
             PeerManager::new(node_id.clone(), config.peer_manager_config.clone());
 
-        let (message_protocol, inbound_rx) = MessageProtocol::new(
+        let (message_protocol, inbound_rx) = MessageProtocol::new_with_max_frame_bytes(
             identity.identity_keypair.clone(),
             identity.sphincs_keypair.clone(),
             identity.kyber_keypair.clone(),
             peer_manager.clone(),
-        );
+            max_frame_bytes,
+        )?;
         message_protocol.set_advertised_addr(config.listen_addr);
 
         // Gossip
@@ -337,6 +385,24 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::timeout;
+
+    #[test]
+    fn frame_size_override_is_bounded_and_dev_only() {
+        assert_eq!(
+            resolve_max_frame_bytes(Some("16777216"), "dev").unwrap(),
+            MAX_CONFIGURABLE_FRAME_BYTES
+        );
+        assert_eq!(
+            resolve_max_frame_bytes(Some("16777216"), "development").unwrap(),
+            MAX_CONFIGURABLE_FRAME_BYTES
+        );
+        assert!(resolve_max_frame_bytes(Some("16777217"), "dev").is_err());
+        assert!(resolve_max_frame_bytes(Some("6291456"), "mainnet").is_err());
+        assert_eq!(
+            resolve_max_frame_bytes(None, "mainnet").unwrap(),
+            MAX_FRAME_BYTES
+        );
+    }
 
     async fn start_test_node(port: u16) -> (Arc<P2PNode>, NodeHandle) {
         let config = P2PNodeConfig {

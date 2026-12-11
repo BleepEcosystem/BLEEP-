@@ -39,6 +39,7 @@ const KEY_TIP_HASH: &[u8] = b"chain:tip_hash";
 const SNAPSHOT_MANIFEST: &str = "bleep-snapshot-manifest.json";
 const SNAPSHOT_TRIE: &str = "bleep-state-trie.bin";
 const TRANSACTION_REPLAY_WINDOW_SECS: u64 = 30;
+pub const MAX_DEV_TRANSACTION_REPLAY_WINDOW_SECS: u64 = 7_200;
 
 /// Persisted account record.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -108,6 +109,7 @@ pub struct StateManager {
     db_path: PathBuf,
     cache: HashMap<String, CacheEntry>,
     block_height: u64,
+    transaction_replay_window_secs: u64,
     /// Sprint 3: Sparse Merkle Trie for O(1)-amortised cryptographic state root.
     trie: SparseMerkleTrie,
 }
@@ -144,6 +146,7 @@ impl StateManager {
             db_path,
             cache: HashMap::new(),
             block_height,
+            transaction_replay_window_secs: TRANSACTION_REPLAY_WINDOW_SECS,
             trie: SparseMerkleTrie::new(),
         };
         state.rebuild_trie_from_db()?;
@@ -166,6 +169,18 @@ impl StateManager {
 
     pub fn get_balance(&self, address: &str) -> u128 {
         self.get_account(address).balance
+    }
+
+    pub fn set_transaction_replay_window_secs(&mut self, secs: u64) -> StateResult<()> {
+        if !(TRANSACTION_REPLAY_WINDOW_SECS..=MAX_DEV_TRANSACTION_REPLAY_WINDOW_SECS)
+            .contains(&secs)
+        {
+            return Err(StateError::Storage(format!(
+                "transaction replay window must be between {TRANSACTION_REPLAY_WINDOW_SECS} and {MAX_DEV_TRANSACTION_REPLAY_WINDOW_SECS} seconds"
+            )));
+        }
+        self.transaction_replay_window_secs = secs;
+        Ok(())
     }
 
     pub fn set_balance(&mut self, address: &str, balance: u128) {
@@ -740,7 +755,7 @@ impl StateManager {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if now.abs_diff(timestamp) > TRANSACTION_REPLAY_WINDOW_SECS {
+        if now.abs_diff(timestamp) > self.transaction_replay_window_secs {
             log::warn!(
                 "[StateManager] apply_transfer: timestamp outside replay window (tx={}, now={})",
                 timestamp,
@@ -1178,6 +1193,19 @@ mod tests {
         assert!(!m.apply_transfer("alice", "bob", 100, 0, future_timestamp));
         assert_eq!(m.get_balance("alice"), 500);
         assert_eq!(m.get_nonce("alice"), 0);
+    }
+
+    #[test]
+    fn configured_replay_window_accepts_delayed_dev_transactions() {
+        let mut m = fresh();
+        m.mint("alice", 500).expect("mint");
+        m.set_transaction_replay_window_secs(60)
+            .expect("valid replay window");
+        let delayed_timestamp = now().saturating_sub(45);
+
+        assert!(m.apply_transfer("alice", "bob", 100, 0, delayed_timestamp));
+        assert_eq!(m.get_balance("alice"), 400);
+        assert_eq!(m.get_nonce("alice"), 1);
     }
 
     #[test]

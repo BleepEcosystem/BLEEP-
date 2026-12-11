@@ -71,7 +71,7 @@ use bleep_sig_availability::{
 use bleep_scheduler::{BlockTick, Scheduler};
 
 // ── Governance ────────────────────────────────────────────────────────────────
-use bleep_auth::AuthService;
+use bleep_auth::{AuthService, Role};
 use bleep_governance::governance_core::GovernanceEngine;
 
 // ── P2P ───────────────────────────────────────────────────────────────────────
@@ -122,8 +122,7 @@ fn verify_pos_vrf_block(
     parent: &Block,
     active_validators: &[ValidatorIdentity],
 ) -> Result<(), String> {
-    if block.index != parent.index.saturating_add(1)
-        || block.previous_hash != parent.compute_hash()
+    if block.index != parent.index.saturating_add(1) || block.previous_hash != parent.compute_hash()
     {
         return Err("Block does not extend the supplied parent".into());
     }
@@ -344,6 +343,118 @@ fn parse_network_config(
     })
 }
 
+fn resolve_active_validator_id(
+    registry: &ValidatorRegistry,
+    signing_public_key: &[u8],
+) -> Result<String, String> {
+    let signing_key_id = hex::encode(signing_public_key);
+    let mut matching_ids = registry
+        .get_active_validators()
+        .into_iter()
+        .filter(|validator| {
+            validator
+                .signing_key_id
+                .eq_ignore_ascii_case(&signing_key_id)
+        })
+        .map(|validator| validator.id.clone());
+    let Some(validator_id) = matching_ids.next() else {
+        return Err("this node's signing key is not an active validator".into());
+    };
+    if matching_ids.next().is_some() {
+        return Err("this node's signing key is assigned to multiple active validators".into());
+    }
+    Ok(validator_id)
+}
+
+fn load_validator_registry_bootstrap(
+    path: &std::path::Path,
+    local_signing_public_key: &[u8],
+) -> Result<ValidatorRegistry, String> {
+    let snapshot = std::fs::read(path).map_err(|error| {
+        format!(
+            "Validator registry bootstrap file {} could not be read: {error}",
+            path.display()
+        )
+    })?;
+    let registry = ValidatorRegistry::from_persistent_bytes(&snapshot).map_err(|error| {
+        format!(
+            "Validator registry bootstrap file {} is invalid: {error}",
+            path.display()
+        )
+    })?;
+    resolve_active_validator_id(&registry, local_signing_public_key).map_err(|error| {
+        format!(
+            "Validator registry bootstrap file {} does not include this node as a unique active validator: {error}",
+            path.display()
+        )
+    })?;
+    Ok(registry)
+}
+
+async fn bootstrap_local_dev_admin(
+    auth_service: &AuthService,
+    network_mode: &str,
+    identity_id: &str,
+    password: String,
+) -> Result<(), String> {
+    if !matches!(
+        network_mode.trim().to_ascii_lowercase().as_str(),
+        "dev" | "development" | "test"
+    ) {
+        return Err("local development admin is only available in dev/test network mode".into());
+    }
+    if identity_id.trim().is_empty() {
+        return Err("BLEEP_DEV_ADMIN_ID must not be empty".into());
+    }
+    if password.len() < 32 {
+        return Err("BLEEP_DEV_ADMIN_PASSWORD must contain at least 32 characters".into());
+    }
+
+    auth_service
+        .credentials
+        .write()
+        .await
+        .store_password(identity_id, password)
+        .map_err(|error| format!("Local development admin credential setup failed: {error}"))?;
+    auth_service
+        .rbac
+        .assign_role(identity_id, Role::SystemAdmin);
+    Ok(())
+}
+
+fn dev_network_tx_batch_limit(network_mode: &str) -> Option<usize> {
+    matches!(
+        network_mode.trim().to_ascii_lowercase().as_str(),
+        "dev" | "development" | "test"
+    )
+    .then_some(bleep_consensus::block_producer::MAX_DEV_TXS_PER_BLOCK)
+}
+
+fn dev_network_tx_replay_window_secs(
+    network_mode: &str,
+    value: Option<&str>,
+) -> Result<Option<u64>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if !matches!(
+        network_mode.trim().to_ascii_lowercase().as_str(),
+        "dev" | "development" | "test"
+    ) {
+        return Err("BLEEP_DEV_TX_REPLAY_WINDOW_SECS is only allowed in dev/test mode".into());
+    }
+    let secs = value
+        .parse::<u64>()
+        .map_err(|error| format!("invalid BLEEP_DEV_TX_REPLAY_WINDOW_SECS value: {error}"))?;
+    if !(30..=bleep_state::state_manager::MAX_DEV_TRANSACTION_REPLAY_WINDOW_SECS).contains(&secs) {
+        return Err(format!(
+            "BLEEP_DEV_TX_REPLAY_WINDOW_SECS must be between 30 and {} seconds",
+            bleep_state::state_manager::MAX_DEV_TRANSACTION_REPLAY_WINDOW_SECS
+        ));
+    }
+    Ok(Some(secs))
+}
+
 fn load_network_config() -> Result<NetworkConfig, Box<dyn Error>> {
     let raw = if let Ok(path) = std::env::var("BLEEP_GENESIS_CONFIG") {
         std::fs::read_to_string(path)?
@@ -371,6 +482,34 @@ mod epoch_config_tests {
     }
 
     #[test]
+    fn dev_networks_use_a_bounded_block_batch() {
+        assert_eq!(
+            dev_network_tx_batch_limit("dev"),
+            Some(bleep_consensus::block_producer::MAX_DEV_TXS_PER_BLOCK)
+        );
+        assert_eq!(
+            dev_network_tx_batch_limit("development"),
+            Some(bleep_consensus::block_producer::MAX_DEV_TXS_PER_BLOCK)
+        );
+        assert_eq!(dev_network_tx_batch_limit("testnet"), None);
+        assert_eq!(dev_network_tx_batch_limit("mainnet"), None);
+    }
+
+    #[test]
+    fn extended_transaction_replay_window_is_dev_only_and_capped() {
+        assert_eq!(
+            dev_network_tx_replay_window_secs("dev", Some("7200")).unwrap(),
+            Some(7_200)
+        );
+        assert_eq!(
+            dev_network_tx_replay_window_secs("dev", None).unwrap(),
+            None
+        );
+        assert!(dev_network_tx_replay_window_secs("mainnet", Some("3600")).is_err());
+        assert!(dev_network_tx_replay_window_secs("dev", Some("7201")).is_err());
+    }
+
+    #[test]
     fn rejects_invalid_network_config_and_empty_chain_override() {
         assert!(parse_network_config(r#"{"chain_id":"x","consensus":{}}"#, None).is_err());
         assert!(parse_network_config(
@@ -380,9 +519,91 @@ mod epoch_config_tests {
         .is_err());
         assert!(embedded_network_config(Some("unknown")).is_err());
     }
+
+    #[test]
+    fn shared_registry_bootstrap_requires_this_nodes_active_signing_key() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory");
+        let registry_path = temp_dir.path().join("validator-registry.json");
+        let (signing_public_key, signing_secret_key) = generate_tx_keypair();
+        let (kyber_public_key, _) = KyberKem::keygen().expect("generate Kyber key");
+        let identity = ValidatorIdentity::new_with_vrf_public_key(
+            "validator-1".into(),
+            kyber_public_key.as_bytes().to_vec(),
+            hex::encode(&signing_public_key),
+            bleep_consensus::pos_engine::PoSConsensusEngine::derive_vrf_public_key(
+                &signing_secret_key,
+            )
+            .expect("derive VRF public key"),
+            1_000_000,
+            0,
+        )
+        .expect("create validator identity");
+        let mut registry = ValidatorRegistry::new();
+        registry
+            .register_validator(identity)
+            .expect("register validator");
+        registry
+            .activate_validator("validator-1")
+            .expect("activate validator");
+        std::fs::write(
+            &registry_path,
+            registry
+                .to_persistent_bytes()
+                .expect("serialize validator registry"),
+        )
+        .expect("write validator registry");
+
+        let loaded = load_validator_registry_bootstrap(&registry_path, &signing_public_key)
+            .expect("load registry for its active local validator");
+        assert_eq!(
+            resolve_active_validator_id(&loaded, &signing_public_key).unwrap(),
+            "validator-1"
+        );
+        assert!(load_validator_registry_bootstrap(&registry_path, &[0; 64]).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_dev_admin_requires_explicit_dev_mode_and_password() {
+        let auth_service = AuthService::new((0u8..32).collect()).expect("auth service");
+        let password = "a sufficiently long local development password";
+        assert!(bootstrap_local_dev_admin(
+            &auth_service,
+            "testnet",
+            "internal-admin",
+            password.into(),
+        )
+        .await
+        .is_err());
+        assert!(
+            bootstrap_local_dev_admin(&auth_service, "dev", "internal-admin", "short".into(),)
+                .await
+                .is_err()
+        );
+        bootstrap_local_dev_admin(&auth_service, "dev", "internal-admin", password.into())
+            .await
+            .expect("bootstrap explicitly configured dev admin");
+        let session = auth_service
+            .login("internal-admin", password)
+            .await
+            .expect("dev admin login");
+        let claims = auth_service
+            .sessions
+            .validate(&session.token)
+            .await
+            .expect("validate dev admin session");
+        assert!(claims.roles.contains(&Role::SystemAdmin));
+    }
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
+    let network_mode = std::env::var("BLEEP_NETWORK_MODE").unwrap_or_default();
+    let tx_replay_window_secs = dev_network_tx_replay_window_secs(
+        &network_mode,
+        std::env::var("BLEEP_DEV_TX_REPLAY_WINDOW_SECS")
+            .ok()
+            .as_deref(),
+    )
+    .map_err(std::io::Error::other)?;
     let network_config = load_network_config()?;
     std::env::set_var("BLEEP_CHAIN_ID", &network_config.chain_id);
     let blocks_per_epoch = network_config.blocks_per_epoch;
@@ -475,6 +696,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
             .into());
         }
     };
+    if let Some(window_secs) = tx_replay_window_secs {
+        state
+            .set_transaction_replay_window_secs(window_secs)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        info!(
+            "Dev/test transaction replay window extended to {} seconds",
+            window_secs
+        );
+    }
 
     // Mint the canonical launch unlocks only into a fresh genesis state.
     // Existing height-0 state with a different supply must be migrated or reset,
@@ -598,37 +828,76 @@ async fn run() -> Result<(), Box<dyn Error>> {
             .get_application_data(VALIDATOR_REGISTRY_KEY)
             .map_err(|error| format!("Validator registry load failed: {error}"))?
         {
-            Some(bytes) => ValidatorRegistry::from_persistent_bytes(&bytes)
-                .map_err(|error| format!("Persisted validator registry is invalid: {error}"))?,
+            Some(bytes) => {
+                let registry = ValidatorRegistry::from_persistent_bytes(&bytes)
+                    .map_err(|error| format!("Persisted validator registry is invalid: {error}"))?;
+                if let Some(registry_path) = std::env::var_os("BLEEP_VALIDATOR_REGISTRY_FILE") {
+                    let registry_path = std::path::PathBuf::from(registry_path);
+                    let bootstrap = load_validator_registry_bootstrap(&registry_path, &sphincs_pk)?;
+                    if registry
+                        .to_persistent_bytes()
+                        .map_err(|error| format!("Validator registry encoding failed: {error}"))?
+                        != bootstrap.to_persistent_bytes().map_err(|error| {
+                            format!("Validator registry encoding failed: {error}")
+                        })?
+                    {
+                        return Err(format!(
+                            "Persisted validator registry does not match bootstrap file {}; restore a matching chain state or start from fresh state",
+                            registry_path.display()
+                        )
+                        .into());
+                    }
+                }
+                registry
+            }
             None if state_guard.block_height() == 0 => {
-                let validator_id = hex::encode(&sphincs_pk[..8]);
-                let identity = ValidatorIdentity::new_with_vrf_public_key(
-                    validator_id.clone(),
-                    kyber_pk.as_bytes().to_vec(),
-                    hex::encode(&sphincs_pk),
-                    bleep_consensus::pos_engine::PoSConsensusEngine::derive_vrf_public_key(
-                        &sphincs_sk,
-                    )?,
-                    1_000_000u128,
-                    0,
-                )
-                .map_err(|error| format!("Genesis validator initialization failed: {error}"))?;
+                if let Some(registry_path) = std::env::var_os("BLEEP_VALIDATOR_REGISTRY_FILE") {
+                    let registry_path = std::path::PathBuf::from(registry_path);
+                    let registry = load_validator_registry_bootstrap(&registry_path, &sphincs_pk)?;
+                    let persisted = registry
+                        .to_persistent_bytes()
+                        .map_err(|error| format!("Validator registry encoding failed: {error}"))?;
+                    state_guard
+                        .put_application_data(VALIDATOR_REGISTRY_KEY, &persisted)
+                        .map_err(|error| {
+                            format!("Validator registry persistence failed: {error}")
+                        })?;
+                    info!(
+                        "  ✅ Loaded {} active validators from {}",
+                        registry.active_validator_count(),
+                        registry_path.display()
+                    );
+                    registry
+                } else {
+                    let validator_id = hex::encode(&sphincs_pk[..8]);
+                    let identity = ValidatorIdentity::new_with_vrf_public_key(
+                        validator_id.clone(),
+                        kyber_pk.as_bytes().to_vec(),
+                        hex::encode(&sphincs_pk),
+                        bleep_consensus::pos_engine::PoSConsensusEngine::derive_vrf_public_key(
+                            &sphincs_sk,
+                        )?,
+                        1_000_000u128,
+                        0,
+                    )
+                    .map_err(|error| format!("Genesis validator initialization failed: {error}"))?;
 
-                let mut registry = ValidatorRegistry::new();
-                registry
-                    .register_validator(identity)
-                    .and_then(|_| registry.activate_validator(&validator_id))
-                    .map_err(|error| format!("Genesis validator activation failed: {error}"))?;
-                let snapshot = registry
-                    .to_persistent_bytes()
-                    .map_err(|error| format!("Genesis validator registry encoding failed: {error}"))?;
-                state_guard
-                    .put_application_data(VALIDATOR_REGISTRY_KEY, &snapshot)
-                    .map_err(|error| format!("Genesis validator registry persistence failed: {error}"))?;
-                info!(
-                    "  ✅ Genesis validator registered and persisted: id={validator_id}"
-                );
-                registry
+                    let mut registry = ValidatorRegistry::new();
+                    registry
+                        .register_validator(identity)
+                        .and_then(|_| registry.activate_validator(&validator_id))
+                        .map_err(|error| format!("Genesis validator activation failed: {error}"))?;
+                    let snapshot = registry.to_persistent_bytes().map_err(|error| {
+                        format!("Genesis validator registry encoding failed: {error}")
+                    })?;
+                    state_guard
+                        .put_application_data(VALIDATOR_REGISTRY_KEY, &snapshot)
+                        .map_err(|error| {
+                            format!("Genesis validator registry persistence failed: {error}")
+                        })?;
+                    info!("  ✅ Genesis validator registered and persisted: id={validator_id}");
+                    registry
+                }
             }
             None => {
                 return Err(format!(
@@ -640,6 +909,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
     };
     let validator_registry = Arc::new(Mutex::new(validator_registry));
+    let local_validator_id =
+        resolve_active_validator_id(&validator_registry.lock(), &sphincs_pk)
+            .map_err(|error| format!("Local validator identity resolution failed: {error}"))?;
     let slashing_engine = Arc::new(Mutex::new(SlashingEngine::new()));
 
     // ── Step 6c: STARK initialization ─────────────────────────────────────────
@@ -666,8 +938,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         );
 
         for validator in validator_registry.lock().get_all_validators() {
-            rt.register_validator(validator.id.as_bytes().to_vec(), validator.effective_stake())
-                .map_err(|error| format!("Economics validator initialization failed: {error}"))?;
+            rt.register_validator(
+                validator.id.as_bytes().to_vec(),
+                validator.effective_stake(),
+            )
+            .map_err(|error| format!("Economics validator initialization failed: {error}"))?;
         }
 
         info!(
@@ -751,7 +1026,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
         p2p_node.peer_count()
     );
 
-    let local_validator_id = hex::encode(&sphincs_pk[..8]);
     let pbft_validator_keys = validator_registry
         .lock()
         .get_active_validators()
@@ -811,8 +1085,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // Build BlockProducer — proper (sk, pk) keypair, VM execution per-tx.
     // It gossips complete serialized blocks directly through the P2P node.
     let (mut block_producer, block_rx) = BlockProducer::new_with_sig_availability(
-        hex::encode(&sphincs_pk[..8]), // validator_id (first 8 bytes of SPHINCS+ PK)
-        1_000_000u64,                  // stake weight
+        local_validator_id.clone(),
+        1_000_000u64, // stake weight
         Arc::clone(&tx_pool),
         Arc::clone(&blockchain),
         Arc::clone(&state),
@@ -822,6 +1096,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Some(sal_bridge.clone()),
     );
     block_producer.set_chain_id(chain_id.clone());
+    if let Some(max_txs_per_block) =
+        dev_network_tx_batch_limit(&std::env::var("BLEEP_NETWORK_MODE").unwrap_or_default())
+    {
+        block_producer
+            .set_max_txs_per_block(max_txs_per_block)
+            .map_err(std::io::Error::other)?;
+        info!(
+            "Dev/test block transaction batch capped at {}",
+            max_txs_per_block
+        );
+    }
     block_producer.set_validator_registry(Arc::clone(&validator_registry));
     block_producer.set_pbft_finality(Arc::clone(&live_pbft_finality));
     let canonical_commit_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -857,6 +1142,24 @@ async fn run() -> Result<(), Box<dyn Error>> {
         error!("Failed to initialize AuthService: {}", e);
         std::process::exit(1);
     }));
+    let enable_dev_admin = match std::env::var("BLEEP_ENABLE_DEV_ADMIN") {
+        Ok(value) if matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1") => true,
+        Ok(value) if matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "0") => false,
+        Ok(_) => return Err("BLEEP_ENABLE_DEV_ADMIN must be true or false".into()),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(error) => return Err(format!("BLEEP_ENABLE_DEV_ADMIN: {error}").into()),
+    };
+    if enable_dev_admin {
+        let network_mode = std::env::var("BLEEP_NETWORK_MODE").unwrap_or_default();
+        let admin_id =
+            std::env::var("BLEEP_DEV_ADMIN_ID").unwrap_or_else(|_| "local-dev-admin".into());
+        let admin_password = std::env::var("BLEEP_DEV_ADMIN_PASSWORD")
+            .map_err(|_| "BLEEP_DEV_ADMIN_PASSWORD is required when BLEEP_ENABLE_DEV_ADMIN=true")?;
+        bootstrap_local_dev_admin(&auth_service, &network_mode, &admin_id, admin_password)
+            .await
+            .map_err(|error| format!("Development admin bootstrap failed: {error}"))?;
+        info!("Development-only system admin enabled for identity {admin_id}");
+    }
 
     // Build live RpcState — wires the live StateManager for /rpc/state and
     // /rpc/proof, and shares the same atomic counters with the relay task so
@@ -900,7 +1203,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         rpc_txs_relay.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     gas_relay.set(fb.gas_used as i64);
-                    rpc_height_relay.store(fb.height, std::sync::atomic::Ordering::Relaxed);
+                    rpc_height_relay.fetch_max(fb.height, std::sync::atomic::Ordering::Relaxed);
 
                     // Accumulate fee revenue (gas_used * base_fee approximation)
                     epoch_fee_revenue =
@@ -978,12 +1281,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let inbound_genesis_hash = genesis_hash.clone();
     let inbound_commit_lock = Arc::clone(&canonical_commit_lock);
     let inbound_pbft_finality = Arc::clone(&live_pbft_finality);
+    let inbound_rpc_txs_processed = Arc::clone(&rpc_state.txs_processed);
+    let inbound_rpc_chain_height = Arc::clone(&rpc_state.chain_height);
 
     let inbound_handle = tokio::spawn(async move {
         info!("[InboundBlockHandler] Listening for P2P block gossip…");
+        const MAX_PENDING_INBOUND_BLOCKS: usize = 4;
+        let mut pending_blocks: Vec<(bleep_p2p::NodeId, bleep_p2p::SecureMessage, Block)> =
+            Vec::new();
         loop {
             match inbound_p2p_node.recv_with_payload().await {
-                Some((peer_id, mut msg, plaintext)) => {
+                Some((mut peer_id, mut msg, plaintext)) => {
                     msg.payload = plaintext;
                     if msg.message_type == MessageType::Transaction {
                         let transaction: bleep_core::transaction::ZKTransaction =
@@ -1082,6 +1390,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     .get_active_validators()
                                     .into_iter()
                                     .filter(|validator| validator.can_participate())
+                                    .cloned()
                                     .collect();
                                 let proposer_id = active
                                     .iter()
@@ -1114,8 +1423,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 );
                                 continue;
                             };
-                            let Some(parent) =
-                                inbound_blockchain.read().unwrap().latest_block()
+                            let Some(parent) = inbound_blockchain.read().unwrap().latest_block()
                             else {
                                 continue;
                             };
@@ -1166,8 +1474,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 .map(|validator| validator.vrf_public_key.as_slice());
                             if !proposer_vrf_public_key.is_some_and(|public_key| {
                                 bleep_consensus::pos_engine::PoSConsensusEngine::verify_block_vrf(
-                                    block,
-                                    public_key,
+                                    block, public_key,
                                 )
                                 .is_ok()
                             }) {
@@ -1213,8 +1520,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
                         if let Err(e) = inbound_pbft_finality.receive_message(message) {
                             warn!("[InboundBlockHandler] PBFT message rejected: {}", e);
+                            continue;
                         }
-                        continue;
+                        let ready_block = pending_blocks.iter().position(|entry| {
+                            let block = &entry.2;
+                            inbound_pbft_finality.is_finalized(block.index, &block.compute_hash())
+                        });
+                        inbound_p2p_node.gossip.enqueue(msg, Some(peer_id));
+                        if let Some(index) = ready_block {
+                            let (deferred_peer_id, deferred_msg, _) = pending_blocks.remove(index);
+                            peer_id = deferred_peer_id;
+                            msg = deferred_msg;
+                        } else {
+                            continue;
+                        }
                     }
 
                     if msg.message_type != MessageType::Block {
@@ -1232,10 +1551,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     };
 
                     if !inbound_pbft_finality.is_finalized(block.index, &block.compute_hash()) {
-                        warn!(
-                            "[InboundBlockHandler] Rejecting block {} without a verified PBFT commit quorum",
-                            block.index
-                        );
+                        if pending_blocks.iter().any(|entry| {
+                            let pending_block = &entry.2;
+                            pending_block.index == block.index
+                                && pending_block.compute_hash() == block.compute_hash()
+                        }) {
+                            continue;
+                        }
+                        if pending_blocks.len() >= MAX_PENDING_INBOUND_BLOCKS {
+                            warn!(
+                                "[InboundBlockHandler] Pending block buffer full; dropping unfinalized block {}",
+                                block.index
+                            );
+                            continue;
+                        }
+                        pending_blocks.push((peer_id, msg, block));
                         continue;
                     }
 
@@ -1245,6 +1575,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             .get_active_validators()
                             .into_iter()
                             .filter(|validator| validator.can_participate())
+                            .cloned()
                             .collect();
                         let keys = active_validators
                             .iter()
@@ -1277,9 +1608,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     let Some(parent) = parent else {
                         continue;
                     };
-                    if let Err(error) =
-                        verify_pos_vrf_block(&block, &parent, &active_validators)
-                    {
+                    if let Err(error) = verify_pos_vrf_block(&block, &parent, &active_validators) {
                         warn!(
                             "[InboundBlockHandler] Block {} has invalid proposer VRF: {}",
                             block.index, error
@@ -1381,11 +1710,26 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     };
 
                     if accepted {
+                        pending_blocks.retain(|entry| entry.2.index > block.index);
+                        inbound_rpc_txs_processed.fetch_add(
+                            block.transactions.len() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        inbound_rpc_chain_height
+                            .fetch_max(block.index, std::sync::atomic::Ordering::Relaxed);
+                        for tx in &block.transactions {
+                            let tx_id = format!(
+                                "{}:{}:{}:{}",
+                                tx.sender, tx.receiver, tx.amount, tx.timestamp
+                            );
+                            inbound_tx_pool.remove_confirmed(&tx_id).await;
+                        }
                         info!(
                             "[InboundBlockHandler] ✅ Accepted inbound block {} txs={}",
                             block.index,
                             block.transactions.len()
                         );
+                        inbound_p2p_node.gossip.enqueue(msg, Some(peer_id));
                     }
                 }
                 None => {

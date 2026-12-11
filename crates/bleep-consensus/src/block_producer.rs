@@ -6,8 +6,8 @@
 //! TransactionPool.peek_for_block(MAX_TXS)
 //!   │
 //!   ▼  Convert ZKTransaction → (block::Transaction + VM Intent)
-//! VM Executor.execute(TransferIntent)   ← per-tx intent execution
-//!   │  StateDiff (gas charged, state changes)
+//! VM Executor.execute(TransferIntent)   ← per-tx intent validation
+//!   │  gas + execution status
 //!   ▼
 //! StateManager.apply_transfer           ← native balance accounting
 //! StateManager.persist_canonical_block  ← atomically persist state + history
@@ -49,7 +49,6 @@ use bleep_p2p::types::MessageType;
 
 // VM imports for per-transaction intent execution
 use bleep_vm::execution::executor::{Executor, ExecutorConfig};
-use bleep_vm::execution::state_transition::StateDiff;
 use bleep_vm::intent::{Intent, IntentKind, TransferIntent};
 use bleep_vm::types::ChainId;
 
@@ -78,6 +77,7 @@ pub struct FinalizedBlock {
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 pub const MAX_TXS_PER_BLOCK: usize = 4_096;
+pub const MAX_DEV_TXS_PER_BLOCK: usize = 64;
 pub const BLOCK_INTERVAL_MS: u64 = 3_000;
 const BLOCKS_PER_EPOCH: u64 = 1_000;
 const PROTOCOL_VERSION: u32 = bleep_core::block::CURRENT_PROTOCOL_VERSION;
@@ -149,6 +149,16 @@ impl BlockProducer {
     /// Pin transaction execution to the node's configured network chain ID.
     pub fn set_chain_id(&mut self, chain_id: impl Into<String>) {
         self.config.chain_id = chain_id.into();
+    }
+
+    pub fn set_max_txs_per_block(&mut self, max_txs_per_block: usize) -> Result<(), String> {
+        if !(1..=MAX_TXS_PER_BLOCK).contains(&max_txs_per_block) {
+            return Err(format!(
+                "max transactions per block must be between 1 and {MAX_TXS_PER_BLOCK}"
+            ));
+        }
+        self.config.max_txs_per_block = max_txs_per_block;
+        Ok(())
     }
 
     /// Attach the active validator set used for deterministic proposer choice
@@ -402,13 +412,13 @@ impl BlockProducer {
                         })
                         .map(|validator| validator.vrf_public_key.as_slice())
                 });
-            let previous_randomness =
-                PoSConsensusEngine::randomness_from_parent_block(&parent_block, parent_vrf_public_key)
-                    .map_err(|error| {
-                        format!(
-                            "Cannot derive proposer randomness at height {next_height}: {error}"
-                        )
-                    })?;
+            let previous_randomness = PoSConsensusEngine::randomness_from_parent_block(
+                &parent_block,
+                parent_vrf_public_key,
+            )
+            .map_err(|error| {
+                format!("Cannot derive proposer randomness at height {next_height}: {error}")
+            })?;
             let local_vrf_public_key =
                 PoSConsensusEngine::derive_vrf_public_key(&self.config.validator_sk)?;
             let local_identity = active_identities
@@ -499,8 +509,8 @@ impl BlockProducer {
         // Phase A (no lock): route every tx through the VM executor.
         //   Collects (ZKTransaction, gas, accepted) tuples.
         // Phase B (with lock): apply accepted balance changes to StateManager.
-        let mut vm_results: Vec<(usize, u64, bool, StateDiff)> = Vec::with_capacity(tx_count);
-        // (pending_index, gas, vm_accepted, state_diff)
+        let mut vm_results: Vec<(usize, u64, bool)> = Vec::with_capacity(tx_count);
+        // (pending_index, gas, vm_accepted)
 
         for (idx, zt) in pending.iter().enumerate() {
             let mut from_bytes = [0u8; 32];
@@ -520,49 +530,55 @@ impl BlockProducer {
                 BLEEP_CHAIN_ID,
             );
 
-            // Single VM call — collect gas, accepted, and StateDiff together
-            let (gas, accepted, diff) = match self.executor.execute(&intent).await {
-                Ok(o) => {
-                    let gas = o.bleep_gas;
-                    let accepted = o.success();
-                    let diff = o.state_diff().clone();
-                    (gas, accepted, diff)
-                }
+            let (gas, accepted) = match self.executor.execute(&intent).await {
+                Ok(o) => (o.bleep_gas, o.success()),
                 Err(e) => {
                     warn!(
                         "[BlockProducer] VM error tx {}→{}: {:?}",
                         zt.sender, zt.receiver, e
                     );
-                    (0, false, StateDiff::empty())
+                    (0, false)
                 }
             };
-            vm_results.push((idx, gas, accepted, diff));
+            vm_results.push((idx, gas, accepted));
         }
 
-        // Phase B: acquire state lock (sync), apply accepted txs
-        //
-        // Two accounting paths (both applied for accepted txs):
-        //   1. Native apply_transfer()  — canonical BLEEP balance accounting
-        //   2. VM StateDiff.balances    — EVM/WASM/ZK engine side-effects
-        //      (contract-emitted balance changes beyond the simple transfer)
+        // Blocks encode native transfers only, so canonical state changes must
+        // be replayable from those transfers alone on every validator.
         let mut block_txs: Vec<Transaction> = Vec::with_capacity(tx_count);
         let mut failed_tx_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut total_gas: u64 = 0;
         let any_pending = !pending.is_empty();
+        let execution_checkpoint = self.state.lock().checkpoint();
         {
             let mut state = self.state.lock();
-            for (idx, gas, vm_ok, diff) in &vm_results {
+            for (idx, gas, vm_ok) in &vm_results {
                 let zt = &pending[*idx];
                 if !vm_ok
                     || zt.chain_id != self.config.chain_id
                     || !zt.verify_account_authorization()
-                    || state.get_nonce(&zt.sender) != zt.nonce
                 {
                     warn!(
-                        "[BlockProducer] invalid VM result, authorization, chain ID, or nonce for tx {}→{}",
+                        "[BlockProducer] invalid VM result, authorization, or chain ID for tx {}→{}",
                         zt.sender, zt.receiver
                     );
-                    // Track this failed tx for removal from pool
+                    failed_tx_ids.insert(Self::canonical_tx_id(zt));
+                    continue;
+                }
+
+                let expected_nonce = state.get_nonce(&zt.sender);
+                if expected_nonce < zt.nonce {
+                    debug!(
+                        "[BlockProducer] deferring tx {}→{}: nonce {} is ahead of expected {}",
+                        zt.sender, zt.receiver, zt.nonce, expected_nonce
+                    );
+                    continue;
+                }
+                if expected_nonce > zt.nonce {
+                    warn!(
+                        "[BlockProducer] dropping stale-nonce tx {}→{}: nonce {} is behind expected {}",
+                        zt.sender, zt.receiver, zt.nonce, expected_nonce
+                    );
                     failed_tx_ids.insert(Self::canonical_tx_id(zt));
                     continue;
                 }
@@ -580,45 +596,8 @@ impl BlockProducer {
                         "[BlockProducer] state transition rejected (funds, nonce, or timestamp): {}→{} amt={}",
                         zt.sender, zt.receiver, zt.amount
                     );
-                    // Track this failed tx for removal from pool
                     failed_tx_ids.insert(Self::canonical_tx_id(zt));
                     continue;
-                }
-
-                // Path 2: apply any additional VM-produced balance deltas.
-                // These represent contract-side effects (e.g. gas refunds,
-                // token mints, fee distributions) beyond the transfer itself.
-                // We skip the sender/receiver pair to avoid double-counting.
-                for (acct_bytes, update) in &diff.balances {
-                    let addr = hex::encode(acct_bytes);
-                    // Only apply VM diff for accounts that are not the direct
-                    // transfer pair (those are handled by apply_transfer above).
-                    if addr == zt.sender || addr == zt.receiver {
-                        continue;
-                    }
-                    let current = state.get_balance(&addr);
-                    let new_bal = if update.delta >= 0 {
-                        current.saturating_add(update.delta as u128)
-                    } else {
-                        current.saturating_sub(update.delta.unsigned_abs())
-                    };
-                    state.set_balance(&addr, new_bal);
-                }
-
-                // Path 3: apply nonce updates from VM diff.
-                // For accounts modified by smart contracts (not direct transfers),
-                // bump nonces to the VM-reported value by calling increment_nonce
-                // until we reach the target. Skip sender (already bumped by apply_transfer).
-                for (acct_bytes, nonce_update) in &diff.nonces {
-                    let addr = hex::encode(acct_bytes);
-                    if addr == zt.sender {
-                        continue; // already bumped by apply_transfer above
-                    }
-                    // Bring nonce up to the VM-reported new_nonce
-                    let mut current = state.get_nonce(&addr);
-                    while current < nonce_update.new_nonce {
-                        current = state.increment_nonce(&addr);
-                    }
                 }
 
                 total_gas += gas;
@@ -642,7 +621,7 @@ impl BlockProducer {
         if block_txs.is_empty() {
             if any_pending {
                 info!(
-                    "[BlockProducer] All pending transactions failed; no block produced at height {}",
+                    "[BlockProducer] No executable transactions available; no block produced at height {}",
                     next_height
                 );
             }
@@ -651,6 +630,7 @@ impl BlockProducer {
 
         // ── 5: Compute state root ─────────────────────────────────────────────
         let state_root = self.state.lock().state_root();
+        self.state.lock().restore_checkpoint(execution_checkpoint);
 
         // ── 6: Build block ────────────────────────────────────────────────────
         let mut block = Block::with_consensus_and_sharding(
@@ -684,11 +664,8 @@ impl BlockProducer {
             &block.previous_hash,
         )
         .map_err(|error| format!("Block {next_height} VRF generation failed: {error}"))?;
-        block.zk_proof = PoSConsensusEngine::encode_vrf_stark_envelope(
-            &vrf_output,
-            &vrf_proof,
-            &[],
-        );
+        block.zk_proof =
+            PoSConsensusEngine::encode_vrf_stark_envelope(&vrf_output, &vrf_proof, &[]);
 
         // Every non-genesis block must carry a real SPHINCS+ signature.
         block
@@ -732,6 +709,33 @@ impl BlockProducer {
         let block_hash = block.compute_hash();
         finality.propose(&block)?;
         finality.wait_for_finality(next_height, &block_hash).await?;
+
+        {
+            let mut state = self.state.lock();
+            for tx in &block_txs {
+                if !state.apply_transfer(
+                    &tx.sender,
+                    &tx.receiver,
+                    tx.amount as u128,
+                    tx.nonce,
+                    tx.timestamp,
+                ) {
+                    return Err(format!(
+                        "Block {} state replay rejected transaction {}→{}",
+                        next_height, tx.sender, tx.receiver
+                    ));
+                }
+            }
+            let committed_state_root = state.state_root();
+            if committed_state_root != state_root {
+                return Err(format!(
+                    "Block {} state replay root mismatch: expected {}, got {}",
+                    next_height,
+                    hex::encode(state_root),
+                    hex::encode(committed_state_root)
+                ));
+            }
+        }
 
         // ── 10: Commit to chain only after the PBFT commit quorum ───────────────
         let accepted = {
@@ -877,14 +881,7 @@ impl BlockProducer {
         };
         let smt_root: [u8; 32] = Sha3_256::digest(block.shard_state_root.as_bytes()).into();
 
-        // blocks_per_epoch: testnet=100, mainnet=1000. Derive from epoch_id/index
-        // or use the protocol constant. We use 100 for Phase-6 testnet.
-        let blocks_per_epoch: u64 = if block.epoch_id > 0 && block.index > 0 {
-            // Back-calculate from block index and epoch_id
-            block.index / block.epoch_id.max(1)
-        } else {
-            100 // Phase-6 testnet default
-        };
+        let blocks_per_epoch = BLOCKS_PER_EPOCH;
 
         let pub_inputs = ExtendedBlockPublicInputs {
             block_index: block.index,

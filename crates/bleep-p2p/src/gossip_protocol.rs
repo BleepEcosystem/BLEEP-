@@ -7,6 +7,7 @@
 //! - Anti-flood: per-peer message-rate tracking via PeerScoring.
 //! - All outbound messages are sealed via MessageProtocol (AES-GCM + SPHINCS+).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use tracing::{debug, info, warn};
 
 use crate::message_protocol::MessageProtocol;
 use crate::peer_manager::PeerManager;
-use crate::types::{NodeId, SecureMessage};
+use crate::types::{MessageType, NodeId, SecureMessage};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CONSTANTS
@@ -58,8 +59,10 @@ pub struct GossipProtocol {
     message_protocol: Arc<MessageProtocol>,
     /// LRU cache of already-seen message IDs (prevents re-broadcast).
     seen: Arc<Mutex<LruCache<[u8; 32], ()>>>,
-    /// Pending messages to be spread on the next tick.
-    pub(crate) pending: Arc<Mutex<Vec<PendingMessage>>>,
+    /// Transaction and other bulk messages to be spread after control traffic.
+    pub(crate) pending: Arc<Mutex<VecDeque<PendingMessage>>>,
+    pending_blocks: Arc<Mutex<VecDeque<PendingMessage>>>,
+    pending_consensus: Arc<Mutex<VecDeque<PendingMessage>>>,
 }
 
 impl GossipProtocol {
@@ -73,7 +76,9 @@ impl GossipProtocol {
             seen: Arc::new(Mutex::new(LruCache::new(unsafe {
                 std::num::NonZeroUsize::new_unchecked(SEEN_CACHE_CAPACITY)
             }))),
-            pending: Arc::new(Mutex::new(Vec::new())),
+            pending: Arc::new(Mutex::new(VecDeque::new())),
+            pending_blocks: Arc::new(Mutex::new(VecDeque::new())),
+            pending_consensus: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -89,7 +94,19 @@ impl GossipProtocol {
         seen.put(id, ());
         drop(seen);
 
-        self.pending.lock().push((msg, exclude));
+        match &msg.message_type {
+            MessageType::Custom(_) => self.pending_consensus.lock().push_back((msg, exclude)),
+            MessageType::Block => self.pending_blocks.lock().push_back((msg, exclude)),
+            _ => self.pending.lock().push_back((msg, exclude)),
+        }
+    }
+
+    fn pop_next_pending(&self) -> Option<PendingMessage> {
+        self.pending_consensus
+            .lock()
+            .pop_front()
+            .or_else(|| self.pending_blocks.lock().pop_front())
+            .or_else(|| self.pending.lock().pop_front())
     }
 
     /// Propagate a message immediately (synchronous eager-push path).
@@ -186,11 +203,7 @@ impl GossipProtocol {
         let mut ticker = interval(GOSSIP_TICK);
         loop {
             ticker.tick().await;
-            let batch: Vec<(SecureMessage, Option<NodeId>)> = {
-                let mut pending = self.pending.lock();
-                std::mem::take(&mut *pending)
-            };
-            for (msg, exclude) in batch {
+            while let Some((msg, exclude)) = self.pop_next_pending() {
                 self.spread_queued(msg, exclude.as_ref()).await;
             }
         }
@@ -245,6 +258,31 @@ mod tests {
         g.enqueue(make_msg(), None);
         let pending_count = g.pending.lock().len();
         assert_eq!(pending_count, 2);
+    }
+
+    #[test]
+    fn test_control_gossip_precedes_bulk_transactions() {
+        let g = make_gossip();
+        g.enqueue(make_msg(), None);
+        let mut block = make_msg();
+        block.message_type = MessageType::Block;
+        g.enqueue(block, None);
+        let mut consensus = make_msg();
+        consensus.message_type = MessageType::Custom("BLEEP_PBFT_V1".into());
+        g.enqueue(consensus, None);
+
+        assert!(matches!(
+            g.pop_next_pending().unwrap().0.message_type,
+            MessageType::Custom(_)
+        ));
+        assert!(matches!(
+            g.pop_next_pending().unwrap().0.message_type,
+            MessageType::Block
+        ));
+        assert!(matches!(
+            g.pop_next_pending().unwrap().0.message_type,
+            MessageType::Transaction
+        ));
     }
 
     #[tokio::test]

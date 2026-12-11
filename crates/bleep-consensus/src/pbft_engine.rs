@@ -25,6 +25,16 @@ use tokio::sync::Notify;
 
 const PBFT_VOTE_DOMAIN: &[u8] = b"BLEEP:PBFT:VOTE:V1\0";
 pub const PBFT_MESSAGE_TYPE: &str = "BLEEP_PBFT_V1";
+const MAX_PENDING_PBFT_VOTES: usize = 64;
+
+#[derive(Clone)]
+struct PendingPbftVote {
+    phase: PbftPhase,
+    block_height: u64,
+    block_hash: String,
+    validator_id: String,
+    signature: Vec<u8>,
+}
 
 /// Encode the signed payload for one prepare or commit vote.
 pub fn pbft_vote_message(
@@ -90,6 +100,7 @@ pub struct LivePbftFinality {
     engine: Mutex<PbftConsensusEngine>,
     local_prepare_sent: Mutex<HashSet<u64>>,
     local_commit_sent: Mutex<HashSet<u64>>,
+    pending_votes: Mutex<Vec<PendingPbftVote>>,
     finalized: Notify,
 }
 
@@ -135,6 +146,7 @@ impl LivePbftFinality {
             engine: Mutex::new(engine),
             local_prepare_sent: Mutex::new(HashSet::new()),
             local_commit_sent: Mutex::new(HashSet::new()),
+            pending_votes: Mutex::new(Vec::new()),
             finalized: Notify::new(),
         })
     }
@@ -206,6 +218,7 @@ impl LivePbftFinality {
         if is_new {
             self.send_local_vote(PbftPhase::Prepare, block.index)?;
         }
+        self.apply_pending_votes(block.index, &block.compute_hash());
         Ok(())
     }
 
@@ -217,12 +230,43 @@ impl LivePbftFinality {
         validator_id: &str,
         signature: &[u8],
     ) -> Result<(), String> {
+        if phase == PbftPhase::PrePrepare {
+            return Err("PBFT proposal phase cannot be submitted as a vote".into());
+        }
         {
             let mut engine = self.engine.lock();
-            if engine.block_hashes.get(&block_height).map(String::as_str) != Some(block_hash) {
-                return Err(format!(
-                    "PBFT vote from {validator_id} refers to an unknown block at height {block_height}"
-                ));
+            match engine.block_hashes.get(&block_height) {
+                Some(known_hash) if known_hash != block_hash => {
+                    return Err(format!(
+                        "PBFT vote from {validator_id} refers to an unknown block at height {block_height}"
+                    ));
+                }
+                None => {
+                    self.queue_pending_vote(
+                        &engine,
+                        phase,
+                        block_height,
+                        block_hash,
+                        validator_id,
+                        signature,
+                    )?;
+                    return Ok(());
+                }
+                Some(_) => {}
+            }
+            if phase == PbftPhase::Commit
+                && engine.finalized_blocks.get(&block_height) != Some(&PbftBlockState::Prepared)
+                && engine.finalized_blocks.get(&block_height) != Some(&PbftBlockState::Committed)
+            {
+                self.queue_pending_vote(
+                    &engine,
+                    phase,
+                    block_height,
+                    block_hash,
+                    validator_id,
+                    signature,
+                )?;
+                return Ok(());
             }
             match phase {
                 PbftPhase::Prepare => engine
@@ -242,8 +286,132 @@ impl LivePbftFinality {
 
         if phase == PbftPhase::Prepare {
             self.start_local_commit_if_prepared(block_height)?;
+            self.apply_pending_commit_votes(block_height, block_hash);
         }
         Ok(())
+    }
+
+    fn queue_pending_vote(
+        &self,
+        engine: &PbftConsensusEngine,
+        phase: PbftPhase,
+        block_height: u64,
+        block_hash: &str,
+        validator_id: &str,
+        signature: &[u8],
+    ) -> Result<(), String> {
+        if !engine.known_validators.contains(validator_id) {
+            return Err(format!("PBFT vote from unknown validator {validator_id}"));
+        }
+        let highest_known_height = engine
+            .finalized_blocks
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or_default();
+        if block_height > highest_known_height.saturating_add(1) {
+            return Err(format!(
+                "PBFT vote from {validator_id} is too far ahead at height {block_height}"
+            ));
+        }
+        let mut pending_votes = self.pending_votes.lock();
+        let is_duplicate = pending_votes.iter().any(|vote| {
+            vote.phase == phase
+                && vote.block_height == block_height
+                && vote.block_hash == block_hash
+                && vote.validator_id == validator_id
+        });
+        if !is_duplicate {
+            if pending_votes.len() >= MAX_PENDING_PBFT_VOTES {
+                return Err("PBFT pending-vote buffer is full".into());
+            }
+            pending_votes.push(PendingPbftVote {
+                phase,
+                block_height,
+                block_hash: block_hash.to_string(),
+                validator_id: validator_id.to_string(),
+                signature: signature.to_vec(),
+            });
+        }
+        Ok(())
+    }
+
+    fn apply_pending_votes(&self, height: u64, block_hash: &str) {
+        let mut prepare_votes = {
+            let mut queue = self.pending_votes.lock();
+            let mut matched = Vec::new();
+            queue.retain(|vote| {
+                if vote.block_height == height {
+                    if vote.block_hash != block_hash {
+                        false
+                    } else if vote.phase == PbftPhase::Prepare {
+                        matched.push(vote.clone());
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            });
+            matched
+        };
+        for vote in prepare_votes.drain(..) {
+            if let Err(error) = self.receive_vote(
+                vote.phase,
+                vote.block_height,
+                &vote.block_hash,
+                &vote.validator_id,
+                &vote.signature,
+            ) {
+                warn!(
+                    "Discarding invalid buffered PBFT vote at height {} from {}: {}",
+                    vote.block_height, vote.validator_id, error
+                );
+            }
+        }
+        self.apply_pending_commit_votes(height, block_hash);
+    }
+
+    fn apply_pending_commit_votes(&self, height: u64, block_hash: &str) {
+        let is_prepared = matches!(
+            self.engine.lock().finalized_blocks.get(&height),
+            Some(PbftBlockState::Prepared | PbftBlockState::Committed)
+        );
+        if !is_prepared {
+            return;
+        }
+        let commit_votes = {
+            let mut queue = self.pending_votes.lock();
+            let mut matched = Vec::new();
+            queue.retain(|vote| {
+                if vote.block_height == height && vote.block_hash == block_hash {
+                    if vote.phase == PbftPhase::Commit {
+                        matched.push(vote.clone());
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            });
+            matched
+        };
+        for vote in commit_votes {
+            if let Err(error) = self.receive_vote(
+                vote.phase,
+                vote.block_height,
+                &vote.block_hash,
+                &vote.validator_id,
+                &vote.signature,
+            ) {
+                warn!(
+                    "Discarding invalid buffered PBFT commit at height {} from {}: {}",
+                    vote.block_height, vote.validator_id, error
+                );
+            }
+        }
     }
 
     pub fn receive_message(&self, message: PbftMessage) -> Result<(), String> {
@@ -1057,7 +1225,7 @@ mod tests {
 
     #[test]
     fn live_pbft_requires_authenticated_prepare_and_commit_quorums() {
-        let (engine, secret_keys) = engine_with_keys(&["v1", "v2", "v3"]);
+        let (engine, secret_keys) = engine_with_keys(&["v1", "v2", "v3", "v4"]);
         let validator_keys = engine
             .validator_pubkeys
             .iter()
@@ -1071,6 +1239,7 @@ mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(finality.validator_count(), 4);
         let block = signed_block(&engine, &secret_keys, 600, "h599");
         let block_hash = block.compute_hash();
         finality.propose(&block).unwrap();
@@ -1113,6 +1282,57 @@ mod tests {
         }
 
         assert!(finality.is_finalized(600, &block_hash));
+    }
+
+    #[test]
+    fn live_pbft_buffers_votes_received_before_their_proposal() {
+        let (mut source_engine, secret_keys) = engine_with_keys(&["v1", "v2", "v3", "v4"]);
+        let block = signed_block(&source_engine, &secret_keys, 1, "h0");
+        source_engine.pre_prepare(1, &block).unwrap();
+        let block_hash = block.compute_hash();
+        let validator_keys = source_engine
+            .validator_pubkeys
+            .iter()
+            .map(|(id, key)| (id.clone(), key.clone()))
+            .collect();
+        let finality = LivePbftFinality::new(
+            "v2".into(),
+            validator_keys,
+            secret_keys["v2"].clone(),
+            source_engine.validator_pubkeys["v2"].clone(),
+            None,
+        )
+        .unwrap();
+
+        let prepare_signature =
+            signed_vote(&source_engine, &secret_keys, PbftPhase::Prepare, 1, "v1");
+        finality
+            .receive_vote(PbftPhase::Prepare, 1, &block_hash, "v1", &prepare_signature)
+            .unwrap();
+        assert_eq!(finality.pending_votes.lock().len(), 1);
+        finality.receive_proposal(&block).unwrap();
+
+        for validator_id in ["v1", "v3"] {
+            let signature = signed_vote(
+                &source_engine,
+                &secret_keys,
+                PbftPhase::Commit,
+                1,
+                validator_id,
+            );
+            finality
+                .receive_vote(PbftPhase::Commit, 1, &block_hash, validator_id, &signature)
+                .unwrap();
+        }
+        assert_eq!(finality.pending_votes.lock().len(), 2);
+
+        let prepare_signature =
+            signed_vote(&source_engine, &secret_keys, PbftPhase::Prepare, 1, "v3");
+        finality
+            .receive_vote(PbftPhase::Prepare, 1, &block_hash, "v3", &prepare_signature)
+            .unwrap();
+
+        assert!(finality.is_finalized(1, &block_hash));
     }
 
     #[test]

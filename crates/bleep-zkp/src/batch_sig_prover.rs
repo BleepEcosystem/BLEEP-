@@ -553,6 +553,34 @@ mod tests {
     }
 
     #[test]
+    fn prove_and_verify_testnet_epoch_boundary() {
+        let fast_options = ProofOptions::new(
+            10,
+            4,
+            0,
+            winterfell::FieldExtension::None,
+            4,
+            7,
+            winterfell::BatchingMethod::Linear,
+            winterfell::BatchingMethod::Linear,
+        );
+        let prover = ParallelBatchSigProver::new(1_000, fast_options.clone());
+        let signatures = fake_sigs(1);
+        let mut inputs = test_pub_inputs(1);
+        inputs.block_index = 100;
+        inputs.blocks_per_epoch = 1_000;
+        inputs.batch_seq_id = 100;
+
+        let result = prover
+            .prove_block(inputs, &signatures, &[0x42; 32])
+            .expect("prove_block failed at the epoch boundary");
+        assert_eq!(result.pub_inputs.epoch_id, 0);
+        assert_eq!(result.pub_inputs.blocks_per_epoch, 1_000);
+        ParallelBatchSigProver::verify_block(result.pub_inputs, result.proof, &fast_options)
+            .expect("verify_block failed at the epoch boundary");
+    }
+
+    #[test]
     fn tampered_pub_inputs_fails_verify() {
         let fast_options = ProofOptions::new(
             10,
